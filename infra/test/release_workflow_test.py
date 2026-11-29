@@ -23,6 +23,7 @@ file = root / 'fixture.json'
 data = json.loads(file.read_text())
 def save(): file.write_text(json.dumps(data))
 if name == 'id': print('0')
+elif name == 'timeout': os.execvp(args[1], args[1:])
 elif name == 'flock':
     try: fcntl.flock(int(args[-1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError: sys.exit(1)
@@ -37,14 +38,62 @@ elif name == 'aws':
     source = pathlib.Path(args[args.index('cp') + 1])
     if source.name == 'release.txt': data['manifests'].append(source.read_text())
     save()
+elif name == 'systemctl':
+    unit = next((a for a in args if a.startswith('arran-withdrawal')), '')
+    if data.get('systemctl_unavailable'): sys.exit(1)
+    units = data.setdefault('units', {})
+    state = units.setdefault(unit, {'load': 'loaded', 'active': 'active', 'file': 'enabled'})
+    if args[0] == 'show':
+        prop = next(a for a in args if a.startswith('--property='))
+        if prop == '--property=LoadState' and ((unit.endswith('.timer') and data.get('fail_timer_load')) or
+                                             (unit.endswith('.service') and data.get('fail_service_load'))): sys.exit(1)
+        print({'--property=LoadState': state['load'], '--property=ActiveState': state['active'],
+               '--property=UnitFileState': state['file']}[prop])
+    elif args[0] == 'disable':
+        if data.get('fail_timer_stop'): sys.exit(1)
+        state.update(active='inactive', file='disabled'); save()
+    elif args[0] == 'stop':
+        data.setdefault('stop_attempts', []).append(unit); save()
+        if data.get('fail_service_stop') and unit.endswith('.service'): sys.exit(1)
+        state['active'] = 'inactive'; save()
+    else: raise AssertionError(args)
 elif name == 'docker':
+    if args[:2] == ['--host', 'unix:///var/run/docker.sock']:
+        assert 'DOCKER_CONTEXT' not in os.environ and 'DOCKER_HOST' not in os.environ
+        args = args[2:]
+        if data.get('docker_unavailable'): sys.exit(1)
+        if args[:2] == ['ps', '-a']:
+            rows = [('aaaaaaaaaaaa', 'arran-production', 'db', 'running')]
+            for service, ident in [('api', 'bbbbbbbbbbbb'), ('caddy', 'cccccccccccc')]:
+                running = data['public'] and service not in data.get('stopped_containers', [])
+                rows.append((ident, 'arran-production', service, 'running' if running else 'exited'))
+            if data.get('unknown_service'): rows.append(('dddddddddddd', 'arran-production', 'unknown', 'running'))
+            if data.get('other_project'): rows.append(('eeeeeeeeeeee', 'other-project', 'api', 'running'))
+            if data.get('unlabelled'): rows.append(('ffffffffffff', '', '', 'running'))
+            filters = [args[i + 1] for i, a in enumerate(args[:-1]) if a == '--filter']
+            for ident, project, service, state in rows:
+                if any(f.startswith('label=com.docker.compose.project=') and f.split('=', 2)[2] != project for f in filters): continue
+                workdir = str(root) if project else ''
+                configs = str(root / 'compose.yaml') if project else ''
+                print('|'.join((ident, project, service, workdir, configs, state)))
+            sys.exit(0)
+        if args[:3] == ['stop', '--time', '30']:
+            if data.get('docker_stop_fail') or data.get('docker_stop_no_effect'): sys.exit(1 if data.get('docker_stop_fail') else 0)
+            ident = args[-1]
+            service = {'bbbbbbbbbbbb': 'api', 'cccccccccccc': 'caddy'}[ident]
+            if data.get('stuck_service') != service:
+                stopped = data.setdefault('stopped_containers', [])
+                if service not in stopped: stopped.append(service)
+                if set(stopped) >= {'api', 'caddy'}: data['public'] = False
+            save(); sys.exit(0)
+        raise AssertionError(args)
     if args[:2] == ['image', 'inspect']:
         print(data.get('image_override', 'sha256:' + args[-1])); sys.exit(0)
     assert args[0] == 'compose', args
     args = args[args.index('-f') + 2:]
     if args[:1] == ['config']: pass
     elif args[:1] == ['up']:
-        if 'api' in args: data['public'] = True; save()
+        if 'api' in args: data['public'] = True; data['stopped_containers'] = []; save()
     elif args[:1] == ['stop']: data['public'] = False; save()
     elif args[:1] == ['run']:
         assert args[-1] == 'migrate'
@@ -75,12 +124,12 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        for name in ('common.sh', 'release-state.sh', 'deploy.sh', 'backup.sh', 'grant-runtime.sql', 'restore-cutover.sh'):
+        for name in ('common.sh', 'release-state.sh', 'deploy.sh', 'backup.sh', 'grant-runtime.sql', 'restore-cutover.sh', 'compose.yaml'):
             shutil.copy(OPERATIONS / name, self.root / name)
         (self.root / 'secrets').mkdir()
         (self.root / 'secrets/openai_key').touch()
         (self.root / 'bin').mkdir()
-        for name in ('docker', 'aws', 'id', 'curl', 'cat', 'flock'):
+        for name in ('docker', 'aws', 'id', 'curl', 'cat', 'flock', 'systemctl', 'timeout'):
             tool = self.root / 'bin' / name
             tool.write_text(DOUBLE)
             tool.chmod(0o755)
@@ -99,6 +148,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
 
     def change(self, **values):
         data = self.data()
+        if values.get('public'): data['stopped_containers'] = []
         data.update(values)
         self.fixture.write_text(json.dumps(data))
 
@@ -115,7 +165,66 @@ class ReleaseWorkflowTest(unittest.TestCase):
             self.run_script('restore-cutover.sh', *args, success=False)
             self.assertTrue((self.root / 'state/restore-cutover-blocked').exists())
             self.run_script('deploy.sh', 'update', success=False)
-            self.assertTrue(self.data()['public'])  # existing process is not stopped
+            self.assertFalse(self.data()['public'])
+
+    def test_shutdown_failures_preserve_stop_and_refuse_cutover(self):
+        for failure in ('docker_unavailable', 'docker_stop_fail', 'docker_stop_no_effect',
+                        'unknown_service', 'systemctl_unavailable', 'fail_timer_stop', 'fail_service_stop'):
+            with self.subTest(failure=failure):
+                self.change(public=True, **{failure: True})
+                result = self.run_script('restore-cutover.sh', success=False)
+                self.assertIn('incomplete or unverified', result.stderr)
+                self.assertTrue((self.root / 'state/restore-cutover-blocked').exists())
+                self.run_script('deploy.sh', 'initial', success=False)
+                self.change(**{failure: False})
+
+    def test_shutdown_disables_persistent_timers_and_stops_services(self):
+        self.change(public=True)
+        self.env['DOCKER_CONTEXT'] = 'other-host'
+        self.env['DOCKER_HOST'] = 'tcp://other-host:2375'
+        result = self.run_script('restore-cutover.sh', success=False)
+        self.assertIn('external processing and other hosts are not verified', result.stderr)
+        self.assertFalse(self.data()['public'])
+        for unit, state in self.data()['units'].items():
+            self.assertEqual(state['active'], 'inactive', unit)
+            if unit.endswith('.timer'): self.assertEqual(state['file'], 'disabled', unit)
+
+    def test_one_remaining_api_container_is_unverified(self):
+        self.change(public=True, stuck_service='api')
+        result = self.run_script('restore-cutover.sh', success=False)
+        self.assertIn('incomplete or unverified', result.stderr)
+        self.assertTrue(self.data()['public'])
+        self.assertIn('caddy', self.data()['stopped_containers'])
+
+    def test_other_compose_project_in_same_directory_is_unverified(self):
+        self.change(public=False, other_project=True)
+        result = self.run_script('restore-cutover.sh', success=False)
+        self.assertIn('incomplete or unverified', result.stderr)
+        self.assertTrue((self.root / 'state/restore-cutover-blocked').exists())
+
+    def test_unlabelled_running_container_is_unverified(self):
+        self.change(unlabelled=True)
+        result = self.run_script('restore-cutover.sh', success=False)
+        self.assertIn('incomplete or unverified', result.stderr)
+
+    def test_timer_stop_is_attempted_even_if_disable_or_load_fails(self):
+        for failure in ('fail_timer_stop', 'fail_timer_load'):
+            with self.subTest(failure=failure):
+                self.change(stop_attempts=[], units={}, **{failure: True})
+                result = self.run_script('restore-cutover.sh', success=False)
+                self.assertIn('incomplete or unverified', result.stderr)
+                self.assertIn('arran-withdrawal.timer', self.data()['stop_attempts'])
+                self.assertEqual(self.data()['units']['arran-withdrawal.timer']['active'], 'inactive')
+                if failure == 'fail_timer_load':
+                    self.assertEqual(self.data()['units']['arran-withdrawal.timer']['file'], 'disabled')
+                self.change(**{failure: False})
+
+    def test_service_stop_is_attempted_even_if_load_check_fails(self):
+        self.change(fail_service_load=True)
+        result = self.run_script('restore-cutover.sh', success=False)
+        self.assertIn('incomplete or unverified', result.stderr)
+        self.assertIn('arran-withdrawal.service', self.data()['stop_attempts'])
+        self.assertEqual(self.data()['units']['arran-withdrawal.service']['active'], 'inactive')
 
     def test_restore_request_during_deploy_is_not_accepted_and_can_retry(self):
         self.run_script('deploy.sh', 'initial')
@@ -142,8 +251,10 @@ class ReleaseWorkflowTest(unittest.TestCase):
 
     def test_restore_request_is_recorded_without_deploy_env(self):
         (self.root / 'deploy.env').unlink()
+        self.change(public=True)
         self.run_script('restore-cutover.sh', success=False)
         self.assertTrue((self.root / 'state/restore-cutover-blocked').exists())
+        self.assertFalse(self.data()['public'])
         self.configure('release1')
         self.run_script('deploy.sh', 'initial', success=False)
 
