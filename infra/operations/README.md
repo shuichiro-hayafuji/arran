@@ -98,8 +98,8 @@ S3の `postgres/` は現行objectを作成から7日で論理的に期限切れ�
 
 1. operator短期資格情報でS3の成功した同一prefixから `database.dump`、`database.sha256`、`release.txt` を管理者端末に取得し、復元先のroot専用ディレクトリへ転送します。backup writer資格情報では取得できません。bucket、日時、3ファイルの揃い、対象releaseを確認します。データ内容をログ出力しません。
 2. 復元先でPostgreSQL16を起動し、新ホストの場合はdb-initで新しいロールと空のarran DBを作ります。dumpはrole秘密を含まないため、新ホストの秘密とロールを使います。
-3. rootで `./restore.sh /ABSOLUTE/BACKUP_DIR arran_restore_YYYYMMDD`。checksum確認後、存在しないDBのみ作り、single transactionでrestoreします。同名DBがあれば失敗します。失敗した練習用DBの削除も対象を確認して別途行います。
-4. スキーマ履歴・行数/所有者・主要データを本番の期待値と照合します。対応するreleaseのAPIを、復元DB専用runtime URLで検証します。外部AI送信を停止したまま検証します。runtimeで通常起動でき、DDLと移行履歴書込みが拒否されることを確認します。
+3. rootで `./restore.sh /ABSOLUTE/BACKUP_DIR arran_restore_YYYYMMDD`。checksum確認後、postgres 所有・接続禁止の新規DBを作成し、PUBLIC と runtime の CONNECT を取り除いて実効権限を確認してから接続を有効にします。migrator には CONNECT と public schema の所有権を付け、DB の所有権・CREATE や管理権限を許さず、runtime と migrator のロール所属も拒否します。既存 dump の ACL は適用せず、single transaction で restore します。同名DBがあれば失敗します。復元後の候補内の操作は非特権 migrator で行います。失敗時は今回作成した候補を接続禁止に戻し、全既存セッションに終了を要求し、最大 10 秒間、接続がなくなったことを確認します。終了や接続禁止の処理に失敗した場合はメッセージを確認し、管理者が隔離状態と残存セッションを確認してください。失敗した練習用DBの削除も対象を確認して別途行います。
+4. 復元担当者が migrator／管理者の接続でスキーマ履歴・行数・所有者・主要データを照合します。候補DBへの runtime CONNECT は作成時から付与されないため、runtime URL による API 起動・検証はできません。CONNECT を手動で付けて確認を迂回せず、外部AI送信と API 公開を停止したままにします。証跡照合・切替・公開の手順は未完成です。
 5. **本番接続先を変更せず、API を非公開のままにします。** 実切替の入口は `./restore-cutover.sh` です。現在は独立した退会・同意証跡の取得、真正性・最新性の確認、復元 DB への照合が未実装のため、このコマンドは必ず切替を拒否します。deploy・backup と共通の lock を取得できた場合に `state/restore-cutover-blocked` を記録し、後続の `deploy.sh` を拒否します。lock を取得できない場合は未受付として失敗し、停止記録は作られません。実行中の処理の終了後に必ず再試行してください。停止記録を作った後、退会の timer と service を停止し、ローカル Docker daemon の `arran-production` project に属する API・Caddy・migrate を停止して状態を再確認します。DB は停止しません。設定ファイルがなくても停止を試みます。どの停止・照会でも失敗、タイムアウト、未確認の状態があれば、停止済みと判断せず調査してください。timer は無効化され、復旧手順が確立するまで再有効化しません。これはローカルの限定的な停止であり、外部 AI の処理完了は確認できません。管理者は外部から非公開であることと復元候補環境の隔離も確認してください。同じ lock の下で停止記録の作成と deploy 全体を直列化します。引数や手元のファイルを証跡として受け付けません。復元訓練の `restore.sh` はこの入口を呼ばず、従来どおり別 DB だけに復元します。
 6. この停止は同じホストの現行スクリプトによるものです。停止後はローカル Docker daemon の全コンテナを再照会し、同じ配置の別 Compose project や判別できない稼働コンテナがあれば未確認として報告します。別 project を自動停止することはありません。管理者による直接 SQL rename、Docker 起動、旧 image・旧スクリプト、別ホストでの公開を技術的には防げません。これらを実施せず、公開経路と管理権限を別途制御してください。安全な再公開には独立証跡の真正性・鮮度・障害境界、復元後の照合、停止の解除手順と旧 image の制御が必要で、現時点では用意されていません。停止ファイルを削除して再公開しないでください。
 
@@ -110,6 +110,8 @@ S3の `postgres/` は現行objectを作成から7日で論理的に期限切れ�
 `verify-compose.py` はdaemon不要でComposeを実際に解決し、公開portがCaddyだけ、APIとmigrateの同一image、秘密の分離、内部DBnetworkを検査します。AWSへのアクセスはしません。
 
 DBの実行検証は本番secretを使わず、別の一時ディレクトリにoperationsファイルをコピーし、別のCompose project名を `-p arran-lightsail-test` で指定します。ダミー秘密でdbだけ起動 → migrate → grant-runtime → runtime URLのAPIでhealth → runtimeによるCREATE拒否 → pg_dump → 新規DBへのpg_restore → 履歴/件数比較を実行します。本番のdeploy.envやAWS profileは持ち込みません。終了時は**検証projectだけ** `down -v` します。本番で `down -v` は実行しません。
+
+復元スクリプトの実 PostgreSQL 回帰は、テスト専用・使い捨て container `arran-restore-isolation-test` に `arran.restore.test=only` label を付けて起動し、`ARRAN_RESTORE_TEST_CONTAINER=arran-restore-isolation-test python3 -m unittest infra/test/restore_postgres_integration.py` で実行します。テストはこの container に role と DB を作成するため、既存・本番 container は指定しません。実行後は対象を確認してテスト container のみ削除します。通常の infra チェックは Docker を使用しない command double 試験です。
 
 Linux/amd64 API・PostgreSQL・Caddyの組合せ、TLS/ACME、S3実書込み・snapshot・systemd timerはそれぞれ実環境での検証が必要です。ARMの開発機で代替imageを使ったDB試験をamd64本番起動の証拠にはしません。
 
