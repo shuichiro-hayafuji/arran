@@ -1,3 +1,5 @@
+//go:build evidence_test
+
 package postgres
 
 import (
@@ -231,7 +233,7 @@ func TestWithdrawalV2JournalBridgeFake(t *testing.T) {
 		"STATE#" + ledger + "#" + owner: {"initialized": nv("1"), "withdrawal": nv("0"), "pending": nv("0"), "consent_version": sv("")},
 	}, loseAppend: true}
 	cfg := evidenceauthority.Config{Account: "123456789012", Region: "ap-northeast-1", Table: "evidence", TableID: "fixture-id", LedgerID: ledger, PrincipalARN: "arn:aws:iam::123456789012:user/fixture"}
-	a, err := evidenceauthority.Open(ctx, db, bridgeIdentity{}, cfg)
+	a, err := evidenceauthority.OpenForTest(ctx, db, bridgeIdentity{}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +330,7 @@ func TestEvidenceJournalBridgeEndToEndFake(t *testing.T) {
 	table := "evidence"
 	db := &bridgeDB{rows: map[string]map[string]types.AttributeValue{"HEAD#" + ledger: {"pk": &types.AttributeValueMemberS{Value: "HEAD#" + ledger}, "generation": &types.AttributeValueMemberN{Value: strconv.Itoa(0)}, "digest": &types.AttributeValueMemberS{Value: ""}}}, loseAppend: true}
 	cfg := evidenceauthority.Config{Account: "123456789012", Region: "ap-northeast-1", Table: table, TableID: "fixture-id", LedgerID: ledger, PrincipalARN: "arn:aws:iam::123456789012:user/fixture"}
-	authority, err := evidenceauthority.Open(ctx, db, bridgeIdentity{}, cfg)
+	authority, err := evidenceauthority.OpenForTest(ctx, db, bridgeIdentity{}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +420,7 @@ func TestAdmissionV3JournalBridgeFake(t *testing.T) {
 	nv := func(v string) types.AttributeValue { return &types.AttributeValueMemberN{Value: v} }
 	db := &bridgeDB{rows: map[string]map[string]types.AttributeValue{"HEAD#" + ledger: {"pk": sv("HEAD#" + ledger), "generation": nv("0"), "digest": sv("")}, "STATE#" + ledger + "#" + owner: {"initialized": nv("1"), "withdrawal": nv("0"), "pending": nv("0"), "consent_version": sv("")}}}
 	cfg := evidenceauthority.Config{Account: "123456789012", Region: "ap-northeast-1", Table: "evidence", TableID: "fixture-id", LedgerID: ledger, PrincipalARN: "arn:aws:iam::123456789012:user/fixture"}
-	a, err := evidenceauthority.Open(ctx, db, bridgeIdentity{}, cfg)
+	a, err := evidenceauthority.OpenForTest(ctx, db, bridgeIdentity{}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

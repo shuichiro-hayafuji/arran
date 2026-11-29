@@ -54,13 +54,28 @@ class HarnessTests(unittest.TestCase):
         with patch("harness.run_command", return_value="PASS") as run, \
                 patch("harness.check_server_architecture", return_value="PASS") as architecture, \
                 patch("harness.check_go_format", return_value="PASS"), \
-                patch.dict("os.environ", {"ARRAN_TEST_DATABASE_URL": "test-only"}):
+                patch.dict("os.environ", {"ARRAN_TEST_DATABASE_URL": "test-only", "GOFLAGS": "-tags=evidence_test"}):
             self.assertEqual(harness.main(["check", "server"]), 0)
             architecture.assert_called_once()
-            self.assertEqual(run.call_count, 4)
+            self.assertEqual(run.call_count, 5)
             self.assertTrue(any(call.args[0].name == "agent" for call in run.call_args_list))
             self.assertTrue(all("ARRAN_TEST_DATABASE_URL" not in call.args[2]
                                 for call in run.call_args_list))
+            self.assertTrue(all(call.args[2].get("GOFLAGS") == "" and call.args[2].get("GOENV") == "off" for call in run.call_args_list))
+
+    def test_postgres_go_environment_is_isolated(self):
+        for scope, key in (("postgres", "ARRAN_TEST_DATABASE_URL"), ("postgres-roles", "ARRAN_ROLE_TEST_DATABASE_URL")):
+            with self.subTest(scope=scope), patch.dict("os.environ", {key: "test-only", "GOENV": "/tmp/unsafe-go-env", "GOFLAGS": "-tags=evidence_test"}), patch("harness.run_command", return_value="PASS") as run:
+                self.assertEqual(harness.main(["check", scope]), 0)
+                self.assertTrue(all(call.args[2].get("GOENV") == "off" and call.args[2].get("GOFLAGS") == "" for call in run.call_args_list))
+
+    def test_evidence_test_tag_is_mandatory_and_build_is_untagged(self):
+        for scope in ("postgres", "postgres-roles"):
+            for _, command in harness.commands(scope):
+                self.assertIn("-tags=evidence_test", command)
+        server = harness.commands("server")
+        self.assertTrue(all("-tags=evidence_test" in command for _, command in server if "test" in command or "vet" in command))
+        self.assertEqual(server[-1], ("server", ["go", "build", "./..."]))
 
     def test_dry_run_never_executes(self):
         with patch("harness.subprocess.run") as run, patch("harness.check_docs") as docs, \

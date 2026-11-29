@@ -24,25 +24,25 @@ def commands(scope):
             ["fvm", "flutter", "test"],
         )]
     if scope == "server":
-        return [(directory, ["go", operation, "./..."])
+        return [(directory, ["go", operation, "-tags=evidence_test", "./..."])
                 for directory in ("server", "server/agent")
-                for operation in ("vet", "test")]
+                for operation in ("vet", "test")] + [("server", ["go", "build", "./..."])]
     if scope == "infra":
         return [("infra", ["npm", "run", operation])
                 for operation in ("build", "lint", "test")] + [
                     (".", ["python3", "-m", "unittest", "infra/test/release_workflow_test.py"])]
     if scope == "postgres":
-        return [("server", ["go", "test", "-count=1", "-v", "-run",
+        return [("server", ["go", "test", "-tags=evidence_test", "-count=1", "-v", "-run",
                             "^(TestPostgresOwnershipAndSessions|TestWithdrawalCSVGate|TestWithdrawalLegacyAdmission|TestWithdrawalNotificationFence|TestWithdrawalNotificationRace|TestWithdrawalNotificationNotSent|TestWithdrawalNotificationMigration|TestSyncConsultationReservation|TestSyncConsultationReservationConcurrent|TestSyncConsultationContinuationFence|TestSyncConsultationConflictRollback|TestUsageOperationReceipt|TestUsageOperationNoUsage|TestUsageOperationSendAdmissionRace|TestUsageSendAdapter|TestTrackedConsentUsage|TestTrackedConsentAdmissionSuppressedInsert|TestWithdrawalChatCleanup|TestWithdrawalFailedChatReservedBlocks|TestEvidenceOwnerMigration|TestWithdrawalEvidenceV2Persistence|TestWithdrawalV2AttemptPersistence|TestWithdrawalV2CancellationFencesAttempt|TestWithdrawalV2CancellationConcurrentBind|TestWithdrawalV2CancellationContradictionsFailClosed|TestWithdrawalV2CancellationSuppressedInsert|TestAdmissionV3HeadAdvancedAfterBind|TestAdmissionConfirmationCandidateCrossesJSTMidnight|TestWithdrawalMaterializationCandidateAndBatch|TestAdmissionConfirmationCandidate|TestAdmissionV3JournalResume|TestRestoreCandidateReapply|TestConsentWithdrawalCandidate|TestConsentWithdrawalBridgeCandidate|TestConsentWithdrawalBridgeRestoreCandidate|TestAdmissionV3JournalBridgeFake|TestWithdrawalAdmissionCandidateRejectsClockReversal|TestWithdrawalAdmissionCandidate|TestWithdrawalAdmissionOperationRace|TestWithdrawalNamespaceMigrationWaitsForOldWriter|TestWithdrawalV2AdmissionPreparation|TestWithdrawalV2PreparedGate|TestWithdrawalV2PreparationSendRace|TestWithdrawalV2PreparationOwnerLockRace|TestWithdrawalV2ReminderOwnersDoNotStarve|TestWithdrawalV2PreparedPreviewCleanup|TestWithdrawalV2AdmissionRejectsLegacyAndBusy|TestWithdrawalV2AdmissionCommitFailureRollsBack|TestWithdrawalV2AdmissionModifiedTimeRollsBack|TestWithdrawalV2PreparationSourceMigration|TestWithdrawalV2JournalResume|TestWithdrawalV2CompletionParentMismatch|TestWithdrawalV2JournalBridgeFake|TestEvidenceIntentPreparation|TestEvidenceWitnessReadback|TestEvidenceJournalResumeAfterLostExternalResponse|TestEvidenceSendAdmissionRace|TestEvidenceUnfinishedSendBlocksBatch|TestEvidenceJournalBridgeEndToEndFake)$",
                             "./internal/infrastructure/persistence/postgres"]),
-                ("server", ["go", "test", "-count=1", "-v", "-run",
+                ("server", ["go", "test", "-tags=evidence_test", "-count=1", "-v", "-run",
                             "^TestWithdrawalIntakeDisabledInAppComposition$",
                             "./internal/app"])]
     if scope == "postgres-roles":
-        return [("server", ["go", "test", "-count=1", "-v", "-run",
+        return [("server", ["go", "test", "-tags=evidence_test", "-count=1", "-v", "-run",
                             "^TestRuntimeRoleChecksMigrationsWithoutDDL$",
                             "./internal/infrastructure/persistence/postgres"]),
-                ("server", ["go", "test", "-count=1", "-v", "-run",
+                ("server", ["go", "test", "-tags=evidence_test", "-count=1", "-v", "-run",
                             "^TestOpenAIAccountingInRuntimeApp$", "./internal/app"])]
     return []
 
@@ -137,6 +137,10 @@ def main(argv=None):
                 record("server format", check_go_format(ROOT))
             print("[NOT RUN] PostgreSQL integration; use postgres scope", flush=True)
         env = os.environ.copy()
+        # Ignore both inherited and go env -w persisted build tags.
+        if scope in ("server", "postgres", "postgres-roles"):
+            env["GOENV"] = "off"
+            env["GOFLAGS"] = ""
         required_url = {"postgres": "ARRAN_TEST_DATABASE_URL",
                         "postgres-roles": "ARRAN_ROLE_TEST_DATABASE_URL"}.get(scope)
         for key in ("ARRAN_TEST_DATABASE_URL", "ARRAN_ROLE_TEST_DATABASE_URL"):

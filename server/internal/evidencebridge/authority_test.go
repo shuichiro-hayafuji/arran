@@ -1,3 +1,5 @@
+//go:build evidence_test
+
 package evidencebridge
 
 import (
@@ -70,7 +72,7 @@ func TestBridgeBindsTableLedgerAndSession(t *testing.T) {
 	id := "0123456789abcdef0123456789abcdef"
 	cfg := evidenceauthority.Config{Account: "123456789012", Region: "ap-northeast-1", Table: "evidence", TableID: "fixture-id", LedgerID: id, PrincipalARN: "arn:aws:iam::123456789012:user/fixture"}
 	db := &stubDB{}
-	authority, err := evidenceauthority.Open(ctx, db, stubIdentity{}, cfg)
+	authority, err := evidenceauthority.OpenForTest(ctx, db, stubIdentity{}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +147,7 @@ func TestWithdrawalSessionBindsLedgerAndReportsAbsent(t *testing.T) {
 	id := "0123456789abcdef0123456789abcdef"
 	cfg := evidenceauthority.Config{Account: "123456789012", Region: "ap-northeast-1", Table: "evidence", TableID: "fixture-id", LedgerID: id, PrincipalARN: "arn:aws:iam::123456789012:user/fixture"}
 	db := &stubDB{}
-	authority, err := evidenceauthority.Open(ctx, db, stubIdentity{}, cfg)
+	authority, err := evidenceauthority.OpenForTest(ctx, db, stubIdentity{}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +177,7 @@ func TestBridgeAppendRequiresOwnerState(t *testing.T) {
 	id, owner := "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
 	cfg := evidenceauthority.Config{Account: "123456789012", Region: "ap-northeast-1", Table: "evidence", TableID: "fixture-id", LedgerID: id, PrincipalARN: "arn:aws:iam::123456789012:user/fixture"}
 	db := &stubDB{rows: map[string]map[string]types.AttributeValue{}}
-	a, err := evidenceauthority.Open(ctx, db, stubIdentity{}, cfg)
+	a, err := evidenceauthority.OpenForTest(ctx, db, stubIdentity{}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +205,7 @@ func TestConsentDrainChecksEventAndStableHead(t *testing.T) {
 	id, owner := "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
 	cfg := evidenceauthority.Config{Account: "123456789012", Region: "ap-northeast-1", Table: "evidence", TableID: "fixture-id", LedgerID: id, PrincipalARN: "arn:aws:iam::123456789012:user/fixture"}
 	db := &stubDB{}
-	authority, err := evidenceauthority.Open(ctx, db, stubIdentity{}, cfg)
+	authority, err := evidenceauthority.OpenForTest(ctx, db, stubIdentity{}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

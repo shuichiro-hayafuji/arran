@@ -197,6 +197,14 @@ def check_server_architecture(root, exceptions=DEPENDENCY_EXCEPTIONS):
         if path.name.endswith("_test.go"):
             continue
         source = path.read_text(encoding="utf-8")
+        test_support = "server/internal/evidenceauthority/open_test_support.go"
+        if relative == test_support:
+            if not source.startswith("//go:build evidence_test\n\n"):
+                errors.append(f"{relative}:1: A-S01: fake authority must require evidence_test")
+        elif re.search(r"\bOpenForTest\b", _strip_comments(source)):
+            errors.append(f"{relative}:1: A-S01: product code must not use fake authority")
+        if relative not in {test_support, "server/internal/evidenceauthority/lease.go", "server/internal/evidenceauthority/aws_fixed.go"} and re.search(r"\bopenInjected\b", _strip_comments(source)):
+            errors.append(f"{relative}:1: A-S01: injected authority is restricted to construction boundary")
         key = _package_key(server_root, path)
         package = _package(source)
         expected = _expected_package(key)

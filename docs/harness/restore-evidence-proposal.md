@@ -40,7 +40,7 @@ v1 と v2 の未接続 owner-fenced writer 候補は、本人別 STATE 行をイ
 
 本番に接続するには、少なくとも以下が残る。
 
-- 正しい AWS account、principal、region、table と table ID を使う単一の検証可能な SDK 設定を固定し、STS と DynamoDB の主体が一致しない構成や endpoint の差し替えを拒否する。現在の候補は別クライアントを注入でき、DescribeTable の検査後に同名 table が再作成される競合を防げない。
+- 正しい AWS account、principal、region、table と table ID を使う単一の検証可能な SDK 設定を固定し、STS と DynamoDB の主体が一致しない構成や endpoint の差し替えを拒否する。固定 constructor 候補は期限付きの同一資格情報を一度だけ固定し、STS・DynamoDB を同じ SDK 設定と transport で生成する。endpoint 環境変数と operation 単位の option は拒否し、DynamoDB の account-based endpoint を無効化して東京の標準 endpoint に限定する。期限後は更新せず再構築を要する。fake client 注入は明示的な `evidence_test` build tag のみで、通常の製品 build には含めない。credential の取得・配布、DNS／CA、DescribeTable の検査後に同名 table が再作成される競合、旧 writer の排他は保証しない。
 - アプリ・復旧・削除/管理の権限、table の再作成防止、直接クライアントと旧 image の迂回防止を実環境で検証する。候補 wrapper だけでは権限分離を保証しない。
 - すべての該当 writer を共通の lease と条件付き transaction に通す。head 取得から再公開まで lease と公開停止が継続していることを確認し、孤立イベント、head 巻戻り、欠損、結果不明、監査ログを扱う。
 - `evidenceflow` と PostgreSQL journal を実際の受付・batch・外部 AI 同意・送信経路に結び、DB と外部の各 commit の前後・応答喪失・再起動・同時処理で、外部の記録と本人が確定するまで副作用を許可しない。候補は現在どの本番経路にも接続されていない。

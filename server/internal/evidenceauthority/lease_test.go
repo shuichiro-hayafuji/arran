@@ -3,6 +3,7 @@ package evidenceauthority
 import (
 	"context"
 	"errors"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
@@ -81,15 +82,25 @@ func TestAuthorityAndLeaseFailClosed(t *testing.T) {
 	ctx := context.Background()
 	c := Config{Account: "123456789012", Region: "ap-northeast-1", Table: "evidence", TableID: "table-identity", LedgerID: "0123456789abcdef0123456789abcdef", PrincipalARN: "arn:aws:iam::123456789012:user/fixture"}
 	db := &fakeDB{arn: "arn:aws:dynamodb:ap-northeast-1:123456789012:table/evidence", tableID: c.TableID}
-	if _, err := Open(ctx, db, fakeSTS{account: "000000000000"}, c); err == nil {
+	if _, err := openInjected(ctx, db, fakeSTS{account: "000000000000"}, c); err == nil {
 		t.Fatal("wrong account accepted")
+	}
+	wrongPrincipal := c
+	wrongPrincipal.PrincipalARN = "arn:aws:iam::123456789012:user/other"
+	if _, err := openInjected(ctx, db, fakeSTS{account: c.Account}, wrongPrincipal); err == nil {
+		t.Fatal("wrong principal accepted")
+	}
+	wrongRegion := *db
+	wrongRegion.arn = "arn:aws:dynamodb:us-east-1:123456789012:table/evidence"
+	if _, err := openInjected(ctx, &wrongRegion, fakeSTS{account: c.Account}, c); err == nil {
+		t.Fatal("wrong table region accepted")
 	}
 	wrong := *db
 	wrong.tableID = "replacement"
-	if _, err := Open(ctx, &wrong, fakeSTS{account: c.Account}, c); err == nil {
+	if _, err := openInjected(ctx, &wrong, fakeSTS{account: c.Account}, c); err == nil {
 		t.Fatal("recreated table accepted")
 	}
-	a, err := Open(ctx, db, fakeSTS{account: c.Account}, c)
+	a, err := openInjected(ctx, db, fakeSTS{account: c.Account}, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,6 +120,12 @@ func TestAuthorityAndLeaseFailClosed(t *testing.T) {
 		t.Fatal("fence is not bound to lease")
 	}
 	client := l.Client()
+	if _, err := client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &c.Table, Key: key("HEAD#" + c.LedgerID), ConsistentRead: aws.Bool(true)}, func(o *dynamodb.Options) { o.BaseEndpoint = aws.String("https://attacker.invalid") }); err == nil {
+		t.Fatal("per-call endpoint accepted")
+	}
+	if _, err := client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{}, func(o *dynamodb.Options) { o.Region = "us-east-1" }); err == nil {
+		t.Fatal("per-call region accepted")
+	}
 	otherLedger := "11111111111111111111111111111111"
 	yes := true
 	for _, keyName := range []string{"HEAD#" + otherLedger, "EVENT#" + otherLedger + "#00000000000000000001", "OP#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "FINISH#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "WITHDRAW#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "STATE#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "FENCED#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} {

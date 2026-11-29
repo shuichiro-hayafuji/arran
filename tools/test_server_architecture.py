@@ -15,6 +15,17 @@ from server_architecture import (
 
 
 class ServerArchitectureTests(unittest.TestCase):
+    def test_test_only_authority_is_guarded(self):
+        root = self.fixture()
+        support = "server/internal/evidenceauthority/open_test_support.go"
+        self.write(root, support, "//go:build evidence_test\n\npackage evidenceauthority\nfunc OpenForTest() {}\n")
+        self.assertEqual(self.check(root)[0], "PASS")
+        self.write(root, "server/internal/evidenceauthority/product.go", "package evidenceauthority\nfunc product() { OpenForTest() }\n")
+        self.assertEqual(self.check(root)[0], "FAIL")
+        (root / "server/internal/evidenceauthority/product.go").unlink()
+        self.write(root, support, "package evidenceauthority\nfunc OpenForTest() {}\n")
+        self.assertEqual(self.check(root)[0], "FAIL")
+
     def fixture(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

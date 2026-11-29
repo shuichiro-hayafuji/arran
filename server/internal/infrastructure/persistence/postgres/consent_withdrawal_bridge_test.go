@@ -1,3 +1,5 @@
+//go:build evidence_test
+
 package postgres
 
 import (
@@ -48,7 +50,7 @@ func TestConsentWithdrawalBridgeCandidate(t *testing.T) {
 		stateKey(other):  {"pk": sv(stateKey(other)), "initialized": nv("1"), "withdrawal": nv("0"), "pending": nv("0"), "consent_version": sv("v1")},
 	}}
 	cfg := evidenceauthority.Config{Account: "123456789012", Region: "ap-northeast-1", Table: "evidence", TableID: "fixture-id", LedgerID: ledger, PrincipalARN: "arn:aws:iam::123456789012:user/fixture"}
-	auth, err := evidenceauthority.Open(base, db, bridgeIdentity{}, cfg)
+	auth, err := evidenceauthority.OpenForTest(base, db, bridgeIdentity{}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +220,7 @@ func TestConsentWithdrawalBridgeRestoreCandidate(t *testing.T) {
 	key := "STATE#" + ledger + "#" + owner
 	db := &bridgeDB{rows: map[string]map[string]types.AttributeValue{"HEAD#" + ledger: {"pk": sv("HEAD#" + ledger), "generation": nv("0"), "digest": sv("")}, key: {"pk": sv(key), "initialized": nv("1"), "withdrawal": nv("0"), "pending": nv("0"), "consent_version": sv("v1")}}}
 	cfg := evidenceauthority.Config{Account: "123456789012", Region: "ap-northeast-1", Table: "evidence", TableID: "fixture-id", LedgerID: ledger, PrincipalARN: "arn:aws:iam::123456789012:user/fixture"}
-	authority, err := evidenceauthority.Open(base, db, bridgeIdentity{}, cfg)
+	authority, err := evidenceauthority.OpenForTest(base, db, bridgeIdentity{}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

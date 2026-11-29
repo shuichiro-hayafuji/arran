@@ -38,10 +38,14 @@ func (a *Authority) Matches(table, ledger string) bool {
 	return a != nil && a.cfg.Table == table && a.cfg.LedgerID == ledger
 }
 
-// Open verifies the caller account and exact table ARN plus stable table ID.
+// openInjected verifies the caller account and exact table ARN plus stable table ID.
 // IAM/endpoint identity and administrative compromise remain deployment concerns.
-func Open(ctx context.Context, db DB, stsClient Identity, c Config) (*Authority, error) {
-	if db == nil || stsClient == nil || !regexp.MustCompile(`^[0-9]{12}$`).MatchString(c.Account) || !regexp.MustCompile(`^[a-z0-9-]+$`).MatchString(c.Region) || !regexp.MustCompile(`^[a-zA-Z0-9_.-]{3,255}$`).MatchString(c.Table) || c.TableID == "" || c.PrincipalARN == "" || !idPattern.MatchString(c.LedgerID) {
+func validConfig(c Config) bool {
+	return regexp.MustCompile(`^[0-9]{12}$`).MatchString(c.Account) && regexp.MustCompile(`^[a-z0-9-]+$`).MatchString(c.Region) && regexp.MustCompile(`^[a-zA-Z0-9_.-]{3,255}$`).MatchString(c.Table) && c.TableID != "" && c.PrincipalARN != "" && idPattern.MatchString(c.LedgerID)
+}
+
+func openInjected(ctx context.Context, db DB, stsClient Identity, c Config) (*Authority, error) {
+	if db == nil || stsClient == nil || !validConfig(c) {
 		return nil, ErrUnconfirmed
 	}
 	who, err := stsClient.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
@@ -157,13 +161,13 @@ func (f *FencedClient) permittedKey(values map[string]types.AttributeValue) bool
 
 func (l *Lease) Client() *FencedClient { return &FencedClient{lease: l} }
 func (f *FencedClient) GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
-	if f == nil || f.lease == nil || in == nil || in.TableName == nil || *in.TableName != f.lease.authority.cfg.Table || !f.permittedKey(in.Key) || in.ConsistentRead == nil || !*in.ConsistentRead || f.lease.Valid(ctx) != nil {
+	if f == nil || f.lease == nil || in == nil || len(opts) != 0 || in.TableName == nil || *in.TableName != f.lease.authority.cfg.Table || !f.permittedKey(in.Key) || in.ConsistentRead == nil || !*in.ConsistentRead || f.lease.Valid(ctx) != nil {
 		return nil, ErrUnconfirmed
 	}
 	return f.lease.authority.db.GetItem(ctx, in, opts...)
 }
 func (f *FencedClient) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
-	if f == nil || f.lease == nil || in == nil {
+	if f == nil || f.lease == nil || in == nil || len(opts) != 0 {
 		return nil, ErrUnconfirmed
 	}
 	for _, item := range in.TransactItems {
