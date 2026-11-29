@@ -56,8 +56,8 @@ func (r *Repository) RequestWithdrawal(ctx context.Context, userID int64) error 
 	if err := withdrawalBatchReady(ctx, tx); err != nil {
 		return err
 	}
-	var busy bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ai_consent_inflight WHERE user_id=$1) OR EXISTS(SELECT 1 FROM chat_requests WHERE user_id=$1 AND (status='processing' OR (status='failed' AND quota_reserved))) OR EXISTS(SELECT 1 FROM admin_notifications WHERE user_id=$1 AND (status = 'sending' OR withdrawal_uncertain)) OR EXISTS(SELECT 1 FROM sync_consultation_reservations WHERE user_id=$1 AND state='active') OR EXISTS(SELECT 1 FROM ai_usage_operations WHERE user_id=$1 AND usage_id IS NULL AND no_usage_reason IS NULL) OR EXISTS(SELECT 1 FROM evidence_intents started WHERE started.user_id=$1 AND started.kind='send_started' AND NOT EXISTS (SELECT 1 FROM evidence_intents finished WHERE finished.user_id=started.user_id AND finished.ledger_id=started.ledger_id AND finished.owner_id=started.owner_id AND finished.policy_version=started.policy_version AND finished.related_operation_id=started.operation_id AND finished.kind='send_completed' AND finished.state='witnessed'))`, userID).Scan(&busy); err != nil {
+	busy, err := withdrawalUnresolvedWork(ctx, tx, userID)
+	if err != nil {
 		return err
 	}
 	if busy {
@@ -67,6 +67,13 @@ func (r *Repository) RequestWithdrawal(ctx context.Context, userID int64) error 
 		return err
 	}
 	return tx.Commit()
+}
+
+// withdrawalUnresolvedWork is checked while holding the owner row lock.
+func withdrawalUnresolvedWork(ctx context.Context, tx *sql.Tx, userID int64) (bool, error) {
+	var busy bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ai_consent_inflight WHERE user_id=$1) OR EXISTS(SELECT 1 FROM chat_requests WHERE user_id=$1 AND (status='processing' OR (status='failed' AND quota_reserved))) OR EXISTS(SELECT 1 FROM admin_notifications WHERE user_id=$1 AND (status = 'sending' OR withdrawal_uncertain)) OR EXISTS(SELECT 1 FROM sync_consultation_reservations WHERE user_id=$1 AND state='active') OR EXISTS(SELECT 1 FROM ai_usage_operations WHERE user_id=$1 AND usage_id IS NULL AND no_usage_reason IS NULL) OR EXISTS(SELECT 1 FROM evidence_intents started WHERE started.user_id=$1 AND started.kind='send_started' AND NOT EXISTS (SELECT 1 FROM evidence_intents finished WHERE finished.user_id=started.user_id AND finished.ledger_id=started.ledger_id AND finished.owner_id=started.owner_id AND finished.policy_version=started.policy_version AND finished.related_operation_id=started.operation_id AND finished.kind='send_completed' AND finished.state='witnessed'))`, userID).Scan(&busy)
+	return busy, err
 }
 
 func withdrawalBatchReady(ctx context.Context, tx *sql.Tx) error {
@@ -209,8 +216,8 @@ func (r *Repository) completeWithdrawal(ctx context.Context, userID int64, cutof
 	if completed.Valid || !requested.Before(cutoff) {
 		return tx.Commit()
 	}
-	var busy bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ai_consent_inflight WHERE user_id=$1) OR EXISTS(SELECT 1 FROM chat_requests WHERE user_id=$1 AND (status='processing' OR (status='failed' AND quota_reserved))) OR EXISTS(SELECT 1 FROM admin_notifications WHERE user_id=$1 AND (status = 'sending' OR withdrawal_uncertain)) OR EXISTS(SELECT 1 FROM sync_consultation_reservations WHERE user_id=$1 AND state='active') OR EXISTS(SELECT 1 FROM ai_usage_operations WHERE user_id=$1 AND usage_id IS NULL AND no_usage_reason IS NULL) OR EXISTS(SELECT 1 FROM evidence_intents started WHERE started.user_id=$1 AND started.kind='send_started' AND NOT EXISTS (SELECT 1 FROM evidence_intents finished WHERE finished.user_id=started.user_id AND finished.ledger_id=started.ledger_id AND finished.owner_id=started.owner_id AND finished.policy_version=started.policy_version AND finished.related_operation_id=started.operation_id AND finished.kind='send_completed' AND finished.state='witnessed'))`, userID).Scan(&busy); err != nil {
+	busy, err := withdrawalUnresolvedWork(ctx, tx, userID)
+	if err != nil {
 		return err
 	}
 	if busy {

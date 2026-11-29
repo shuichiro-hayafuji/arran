@@ -45,6 +45,7 @@ var migrations = []struct {
 	{version: 22, file: "022_evidence_intents.sql"},
 	{version: 23, file: "023_withdrawal_evidence_v2.sql"},
 	{version: 24, file: "024_withdrawal_v2_attempts.sql"},
+	{version: 25, file: "025_withdrawal_preparation_source.sql"},
 }
 
 func openDatabase(ctx context.Context, url string, prepare func(context.Context, *sql.DB) error) (*database, error) {

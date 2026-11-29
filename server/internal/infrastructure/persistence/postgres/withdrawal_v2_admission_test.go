@@ -1,0 +1,280 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/shuichirohayafuji/spendable-today/server/internal/identity"
+)
+
+func TestWithdrawalV2AdmissionPreparation(t *testing.T) {
+	if os.Getenv("ARRAN_TEST_DATABASE_URL") == "" {
+		t.Skip("isolated PostgreSQL required")
+	}
+	r := openReconciliationRepository(t)
+	ctx := context.Background()
+	a := identity.WithUser(ctx, 701)
+	b := identity.WithUser(ctx, 702)
+	ledger := "0123456789abcdef0123456789abcdef"
+	op := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := r.RefreshWithdrawalBatchHealth(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The exclusive batch boundary lock keeps preparation from assigning its
+	// timestamp until after the currently active boundary transaction completes.
+	gate, err := r.db.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Rollback()
+	if _, err = gate.ExecContext(ctx, `SELECT pg_advisory_xact_lock(1634890337,1)`); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithTimeout(a, 150*time.Millisecond)
+	defer cancel()
+	if _, err = r.prepareWithdrawalV2Admission(cancelled, 701, ledger, op); err == nil {
+		t.Fatal("cancelled boundary wait accepted")
+	}
+	var n int
+	if err = r.db.DB.QueryRowContext(ctx, `SELECT count(*) FROM evidence_intents WHERE operation_id=$1`, op).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("cancelled transaction persisted: %d %v", n, err)
+	}
+	result := make(chan struct {
+		p   withdrawalV2Payload
+		err error
+	}, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			p, err := r.prepareWithdrawalV2Admission(a, 701, ledger, op)
+			result <- struct {
+				p   withdrawalV2Payload
+				err error
+			}{p, err}
+		}()
+	}
+	select {
+	case <-result:
+		t.Fatal("prepared while boundary held")
+	case <-time.After(150 * time.Millisecond):
+	}
+	var beforeRelease time.Time
+	if err = gate.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&beforeRelease); err != nil {
+		t.Fatal(err)
+	}
+	if err = gate.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	out := <-result
+	if out.err != nil {
+		t.Fatal(out.err)
+	}
+	other := <-result
+	if other.err != nil || other.p != out.p {
+		t.Fatalf("concurrent same-ID preparation differs: %+v %v", other.p, other.err)
+	}
+	when, err := time.Parse(time.RFC3339Nano, out.p.RequestedAt)
+	if err != nil || when.Before(beforeRelease) {
+		t.Fatalf("timestamp not captured after boundary: %s %v", out.p.RequestedAt, err)
+	}
+	// A batch invoked across the next Japanese midnight cannot consume this
+	// prepared row: only withdrawal_requests are eligible for logical deletion.
+	jst := time.FixedZone("Asia/Tokyo", 9*60*60)
+	local := when.In(jst)
+	next := time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, jst)
+	if err = r.RunWithdrawalBatch(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	var active bool
+	if err = r.db.DB.QueryRowContext(ctx, `SELECT is_active FROM users WHERE id=701`).Scan(&active); err != nil || !active {
+		t.Fatal("preparation triggered withdrawal")
+	}
+	if err = r.db.DB.QueryRowContext(ctx, `SELECT count(*) FROM withdrawal_requests WHERE user_id=701`).Scan(&n); err != nil || n != 0 {
+		t.Fatal("preparation accepted request")
+	}
+	again, err := r.prepareWithdrawalV2Admission(a, 701, ledger, op)
+	if err != nil || again != out.p {
+		t.Fatalf("same ID retry changed payload: %+v %v", again, err)
+	}
+	// Response recovery is a read of the earlier payload, not a new admission.
+	// Health can expire and another send can start after preparation commits.
+	if _, err = r.db.DB.ExecContext(ctx, `UPDATE withdrawal_batch_health SET checked_at='epoch' WHERE singleton=TRUE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `INSERT INTO ai_consent_inflight(id,user_id,version) VALUES('later-send',701,'v1')`); err != nil {
+		t.Fatal(err)
+	}
+	again, err = r.prepareWithdrawalV2Admission(a, 701, ledger, op)
+	if err != nil || again != out.p {
+		t.Fatalf("response recovery with stale health and new work: %+v %v", again, err)
+	}
+	if _, err = r.prepareWithdrawalV2Admission(a, 701, "ffffffffffffffffffffffffffffffff", op); err == nil {
+		t.Fatal("different ledger accepted on recovery")
+	}
+	if _, err = r.prepareWithdrawalV2Admission(a, 701, ledger, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"); err == nil {
+		t.Fatal("new ID created while busy and unhealthy")
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `DELETE FROM ai_consent_inflight WHERE id='later-send'`); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.RefreshWithdrawalBatchHealth(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.prepareWithdrawalV2Admission(b, 701, ledger, op); err == nil {
+		t.Fatal("other user prepared for owner")
+	}
+	if _, err = r.prepareWithdrawalV2Admission(b, 702, ledger, op); err == nil {
+		t.Fatal("other owner reused operation ID")
+	}
+	if _, err = r.prepareWithdrawalV2Admission(a, 701, ledger, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"); err == nil {
+		t.Fatal("different ID changed preparation")
+	}
+	// Preparation does not lock the user after commit. This is a limit of the
+	// candidate, not a guarantee that later send or acceptance is safe.
+	work, err := r.db.DB.BeginTx(a, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = lockActiveWithdrawalUser(a, work, 701); err != nil {
+		work.Rollback()
+		t.Fatalf("preparation unexpectedly reserves owner: %v", err)
+	}
+	if err = work.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWithdrawalV2AdmissionModifiedTimeRollsBack(t *testing.T) {
+	if os.Getenv("ARRAN_TEST_DATABASE_URL") == "" {
+		t.Skip("isolated PostgreSQL required")
+	}
+	r := openReconciliationRepository(t)
+	ctx := identity.WithUser(context.Background(), 701)
+	if err := r.RefreshWithdrawalBatchHealth(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.db.DB.ExecContext(ctx, `CREATE FUNCTION test_withdrawal_change_time() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.request_time_utc := '2020-01-01T00:00:00Z'; RETURN NEW; END $$`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.db.DB.ExecContext(ctx, `CREATE TRIGGER test_withdrawal_change_time BEFORE INSERT ON evidence_intents FOR EACH ROW EXECUTE FUNCTION test_withdrawal_change_time()`); err != nil {
+		t.Fatal(err)
+	}
+	ledger, op := "0123456789abcdef0123456789abcdef", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if _, err := r.prepareWithdrawalV2Admission(ctx, 701, ledger, op); err == nil {
+		t.Fatal("modified valid timestamp accepted")
+	}
+	var n int
+	if err := r.db.DB.QueryRowContext(ctx, `SELECT count(*) FROM evidence_intents WHERE operation_id=$1`, op).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("modified timestamp persisted %d: %v", n, err)
+	}
+	if _, err := r.db.DB.ExecContext(ctx, `DROP TRIGGER test_withdrawal_change_time ON evidence_intents`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.prepareWithdrawalV2Admission(ctx, 701, ledger, op); err != nil {
+		t.Fatalf("retry after mismatch rollback: %v", err)
+	}
+}
+
+func TestWithdrawalV2AdmissionRejectsLegacyAndBusy(t *testing.T) {
+	if os.Getenv("ARRAN_TEST_DATABASE_URL") == "" {
+		t.Skip("isolated PostgreSQL required")
+	}
+	r := openReconciliationRepository(t)
+	ctx := identity.WithUser(context.Background(), 701)
+	if err := r.RefreshWithdrawalBatchHealth(ctx); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := r.activeEvidenceOwner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger, op := "0123456789abcdef0123456789abcdef", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	legacy := withdrawalV2Payload{OwnerID: owner, LedgerID: ledger, OperationID: op, Kind: "withdrawal_requested", RequestedAt: "2020-01-01T00:00:00Z"}
+	if err = r.prepareWithdrawalV2(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.prepareWithdrawalV2Admission(ctx, 701, ledger, op); err == nil {
+		t.Fatal("legacy timestamp adopted as boundary timestamp")
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `DELETE FROM evidence_intents WHERE user_id=701 AND operation_id=$1`, op); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `INSERT INTO ai_consent_inflight(id,user_id,version) VALUES($1,701,'v1')`, op); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.prepareWithdrawalV2Admission(ctx, 701, ledger, op); err == nil || !errors.Is(err, errEvidenceIntentUnknown) {
+		t.Fatalf("busy user accepted: %v", err)
+	}
+	var n int
+	if err = r.db.DB.QueryRowContext(ctx, `SELECT count(*) FROM evidence_intents WHERE user_id=701`).Scan(&n); err != nil || n != 0 {
+		t.Fatal("busy preparation persisted")
+	}
+}
+
+func TestWithdrawalV2AdmissionCommitFailureRollsBack(t *testing.T) {
+	if os.Getenv("ARRAN_TEST_DATABASE_URL") == "" {
+		t.Skip("isolated PostgreSQL required")
+	}
+	r := openReconciliationRepository(t)
+	ctx := identity.WithUser(context.Background(), 701)
+	if err := r.RefreshWithdrawalBatchHealth(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.db.DB.ExecContext(ctx, `CREATE FUNCTION test_withdrawal_commit_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected commit failure'; END $$`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.db.DB.ExecContext(ctx, `CREATE CONSTRAINT TRIGGER test_withdrawal_commit_failure AFTER INSERT ON evidence_intents DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_withdrawal_commit_failure()`); err != nil {
+		t.Fatal(err)
+	}
+	ledger, op := "0123456789abcdef0123456789abcdef", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if _, err := r.prepareWithdrawalV2Admission(ctx, 701, ledger, op); err == nil {
+		t.Fatal("failed commit treated as prepared")
+	}
+	var n int
+	if err := r.db.DB.QueryRowContext(ctx, `SELECT count(*) FROM evidence_intents WHERE operation_id=$1`, op).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("failed commit persisted %d: %v", n, err)
+	}
+	if _, err := r.db.DB.ExecContext(ctx, `DROP TRIGGER test_withdrawal_commit_failure ON evidence_intents`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.prepareWithdrawalV2Admission(ctx, 701, ledger, op); err != nil {
+		t.Fatalf("retry after rollback: %v", err)
+	}
+}
+
+func TestWithdrawalV2PreparationSourceMigration(t *testing.T) {
+	if os.Getenv("ARRAN_TEST_DATABASE_URL") == "" {
+		t.Skip("isolated PostgreSQL required")
+	}
+	r := openReconciliationRepository(t)
+	ctx := identity.WithUser(context.Background(), 701)
+	owner, err := r.activeEvidenceOwner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `ALTER TABLE evidence_intents DROP COLUMN preparation_source`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=25`); err != nil {
+		t.Fatal(err)
+	}
+	p := withdrawalV2Payload{OwnerID: owner, LedgerID: "0123456789abcdef0123456789abcdef", OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: "withdrawal_requested", RequestedAt: "2020-01-01T00:00:00Z"}
+	if err = r.prepareWithdrawalV2(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err = Migrate(ctx, r.db.DB); err != nil {
+		t.Fatal(err)
+	}
+	var source string
+	if err = r.db.DB.QueryRowContext(ctx, `SELECT preparation_source FROM evidence_intents WHERE operation_id=$1`, p.OperationID).Scan(&source); err != nil || source != "legacy" {
+		t.Fatalf("old record source %q: %v", source, err)
+	}
+	if err = r.RefreshWithdrawalBatchHealth(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.prepareWithdrawalV2Admission(ctx, 701, p.LedgerID, p.OperationID); err == nil {
+		t.Fatal("migrated legacy timestamp accepted")
+	}
+}
