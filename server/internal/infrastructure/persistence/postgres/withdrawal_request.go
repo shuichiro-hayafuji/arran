@@ -53,6 +53,13 @@ func (r *Repository) RequestWithdrawal(ctx context.Context, userID int64) error 
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	preparing, err := withdrawalPreparationExists(ctx, tx, userID)
+	if err != nil {
+		return err
+	}
+	if preparing {
+		return identity.ErrWithdrawalPreparing
+	}
 	if err := withdrawalBatchReady(ctx, tx); err != nil {
 		return err
 	}
@@ -137,7 +144,23 @@ func lockActiveWithdrawalUser(ctx context.Context, tx *sql.Tx, userID int64) err
 	if pending {
 		return identity.ErrWithdrawalPending
 	}
+	preparing, err := withdrawalPreparationExists(ctx, tx, userID)
+	if err != nil {
+		return err
+	}
+	if preparing {
+		return identity.ErrWithdrawalPreparing
+	}
 	return nil
+}
+
+// withdrawalPreparationExists must run in the same transaction after the
+// owner row is locked. An unconfirmed v2 intent is not an accepted request;
+// there is deliberately no timeout or automatic release of this fence.
+func withdrawalPreparationExists(ctx context.Context, tx *sql.Tx, userID int64) (bool, error) {
+	var preparing bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM evidence_intents WHERE user_id=$1 AND format_version=2 AND kind='withdrawal_requested' AND state='prepared')`, userID).Scan(&preparing)
+	return preparing, err
 }
 
 // RunWithdrawalBatch processes requests received before the most recent

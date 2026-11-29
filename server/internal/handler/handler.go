@@ -459,6 +459,8 @@ func ensureEOF(decoder *json.Decoder) error {
 
 func writeServiceError(w http.ResponseWriter, err error) {
 	switch {
+	case application.IsWithdrawalPreparing(err):
+		writeError(w, http.StatusServiceUnavailable, "withdrawal_preparation_unconfirmed", "退会申し込みの状況を確認できないため、現在この操作はできません。サポートへお問い合わせください。")
 	case errors.Is(err, consultation.ErrConsentRequired):
 		writeError(w, http.StatusForbidden, "consent_required", "外部AIへの送信には説明の確認と同意が必要です。")
 	case errors.Is(err, consultation.ErrConsentUnavailable):

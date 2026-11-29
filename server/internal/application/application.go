@@ -25,6 +25,10 @@ var jst = time.FixedZone("Asia/Tokyo", 9*60*60)
 // IsNotFound is an application-level error mapping for HTTP transport.
 func IsNotFound(err error) bool { return errors.Is(err, domain.ErrNotFound) }
 
+// IsWithdrawalPreparing exposes the unconfirmed preparation boundary without
+// exposing persistence or treating it as an accepted withdrawal.
+func IsWithdrawalPreparing(err error) bool { return errors.Is(err, identity.ErrWithdrawalPreparing) }
+
 type Application struct {
 	imports            ImportManagementRepository
 	reconciliation     ReconciliationRepository
@@ -544,7 +548,7 @@ func (s *Application) UpdateConsultationResult(
 	if errors.Is(extractErr, consultation.ErrConsentRequired) {
 		updated.MemoryExtractionStatus = "consent_required"
 	}
-	if errors.Is(extractErr, consultation.ErrConsentUnavailable) {
+	if errors.Is(extractErr, consultation.ErrConsentUnavailable) || errors.Is(extractErr, identity.ErrWithdrawalPreparing) {
 		updated.MemoryExtractionStatus = "consent_unavailable"
 	}
 	if errors.Is(extractErr, consultation.ErrAIOutcomeUnknown) {
@@ -688,7 +692,7 @@ func (s *Application) CreateMonthlyReview(
 	}
 	candidates, err := reviewAgent.Review(ctx, profile, dashboard, sanitizeForLLM(transactions), consultations, sanitizeReviewCandidates(local))
 	if err != nil {
-		if errors.Is(err, consultation.ErrConsentRequired) || errors.Is(err, consultation.ErrConsentUnavailable) || errors.Is(err, consultation.ErrAIOutcomeUnknown) {
+		if errors.Is(err, consultation.ErrConsentRequired) || errors.Is(err, consultation.ErrConsentUnavailable) || errors.Is(err, consultation.ErrAIOutcomeUnknown) || errors.Is(err, identity.ErrWithdrawalPreparing) {
 			return domain.MonthlyReview{}, err
 		}
 		candidates = local

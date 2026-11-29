@@ -12,8 +12,9 @@ import (
 )
 
 type withdrawalFake struct {
-	records map[int64]bool
-	fail    bool
+	records    map[int64]bool
+	fail       bool
+	requestErr error
 }
 
 func (s *withdrawalFake) WithdrawalAcceptanceEnabled() bool { return false }
@@ -25,6 +26,9 @@ func (s *withdrawalFake) WithdrawalRequested(ctx context.Context) (bool, error) 
 	return s.records[identity.UserID(ctx)], nil
 }
 func (s *withdrawalFake) RequestWithdrawal(ctx context.Context) error {
+	if s.requestErr != nil {
+		return s.requestErr
+	}
 	if s.fail {
 		return errors.New("db")
 	}

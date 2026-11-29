@@ -105,17 +105,37 @@ func (r *Repository) SaveImportPreview(ctx context.Context, id string, items []d
 	}
 	defer tx.Rollback()
 	if err := lockActiveWithdrawalUser(ctx, tx, identity.UserID(ctx)); err != nil {
+		if !errors.Is(err, identity.ErrWithdrawalPreparing) {
+			return err
+		}
+		// Cleanup is the only permitted mutation while preparation is unknown.
+		if cleanupErr := cleanupExpiredUncommittedPreviews(ctx, tx, identity.UserID(ctx), now); cleanupErr != nil {
+			return cleanupErr
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return commitErr
+		}
 		return err
 	}
 	// Expired uncommitted data is removed on the owner's next preview. Empty
 	// successful receipts are retained, just like normal csv_import_batches.
-	if _, err = tx.ExecContext(ctx, userQuery(ctx, "DELETE FROM csv_import_previews WHERE user_id=:user_id AND expires_at<=? AND result IS NULL"), now.UnixNano()); err != nil {
+	if err = cleanupExpiredUncommittedPreviews(ctx, tx, identity.UserID(ctx), now); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, userQuery(ctx, "INSERT INTO csv_import_previews(user_id,id,payload,expires_at) VALUES(:user_id,?,?,?)"), id, string(payload), expires.UnixNano()); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// cleanupExpiredUncommittedPreviews is owner-scoped and runs under the owner
+// row lock. A receipt in either table is retained independently of raw payload.
+func cleanupExpiredUncommittedPreviews(ctx context.Context, tx *sql.Tx, user int64, now time.Time) error {
+	if user <= 0 || identity.UserID(ctx) != user || now.IsZero() {
+		return errors.New("preview cleanup unavailable")
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM csv_import_previews p WHERE p.user_id=$1 AND p.expires_at<=$2 AND p.result IS NULL`, user, now.UnixNano())
+	return err
 }
 func (r *Repository) CommitImportPreview(ctx context.Context, id string, now time.Time) (domain.ImportCommitResult, error) {
 	if id == "" {

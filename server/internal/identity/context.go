@@ -9,6 +9,10 @@ import (
 var ErrWithdrawalBlocked = errors.New("withdrawal cannot be accepted")
 var ErrWithdrawalPending = errors.New("account withdrawal is pending")
 
+// ErrWithdrawalPreparing means that a tentative operation remains unresolved;
+// it must never be interpreted as an accepted withdrawal.
+var ErrWithdrawalPreparing = errors.New("account withdrawal preparation is unconfirmed")
+
 type key struct{}
 type usageTrackingKey struct{}
 type usageOperationKey struct{}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/shuichirohayafuji/spendable-today/server/internal/application"
 	"github.com/shuichirohayafuji/spendable-today/server/internal/consultation"
 )
 
@@ -33,7 +34,9 @@ func (h *handler) grantAIConsent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.consent.Grant(r.Context(), request.Version); err != nil {
-		if errors.Is(err, consultation.ErrWithdrawalPending) {
+		if application.IsWithdrawalPreparing(err) {
+			writeError(w, http.StatusServiceUnavailable, "withdrawal_preparation_unconfirmed", "退会申し込みの状況を確認できないため、新しく同意できません。サポートへお問い合わせください。")
+		} else if errors.Is(err, consultation.ErrWithdrawalPending) {
 			writeError(w, http.StatusConflict, "withdrawal_pending", "退会申し込みの処理中は新しく同意できません。")
 		} else if errors.Is(err, consultation.ErrConsentRequired) {
 			writeError(w, http.StatusConflict, "consent_not_granted", "説明を読み直してからお試しください。")

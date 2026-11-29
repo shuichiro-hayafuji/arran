@@ -239,4 +239,32 @@ func TestOpenAIAccountingInRuntimeApp(t *testing.T) {
 	if err := ownerDB.QueryRowContext(ctx, `SELECT count(*) FROM ai_usage_operations o JOIN llm_usage l ON l.id=o.usage_id AND l.user_id=o.user_id WHERE o.user_id=$1 AND l.operation='monthly_review'`, uid).Scan(&reviewReceipts); err != nil || reviewReceipts != 1 {
 		t.Fatalf("review receipt=%d err=%v", reviewReceipts, err)
 	}
+	// Simulate preparation committing with the result update, immediately
+	// before the separate memory extraction admission. This trigger exists only
+	// in the disposable schema; it is not a production preparation mechanism.
+	function := fmt.Sprintf(`CREATE FUNCTION %s.test_prepare_after_result() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$ BEGIN INSERT INTO %s.evidence_intents(user_id,owner_id,ledger_id,operation_id,kind,policy_version,format_version,request_time_utc,preparation_source) SELECT id,evidence_owner_id,'0123456789abcdef0123456789abcdef','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','withdrawal_requested','',2,'2026-11-29T00:00:00Z','db_boundary' FROM %s.users WHERE id=NEW.user_id; RETURN NEW; END $$`, schema, schema, schema)
+	if _, err = ownerDB.ExecContext(ctx, function); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = ownerDB.ExecContext(ctx, `CREATE TRIGGER test_prepare_after_result AFTER UPDATE OF status ON consultations FOR EACH ROW WHEN (NEW.status='skipped') EXECUTE FUNCTION test_prepare_after_result()`); err != nil {
+		t.Fatal(err)
+	}
+	beforeCalls := calls
+	savedResult := request("PATCH", fmt.Sprintf("/consultations/%d/result", chat.ID), `{"status":"skipped"}`, logged.AccessToken)
+	var saved struct {
+		Status       string `json:"status"`
+		MemoryStatus string `json:"memory_extraction_status"`
+	}
+	if calls != beforeCalls || savedResult.Code != http.StatusOK || json.Unmarshal(savedResult.Body.Bytes(), &saved) != nil || saved.Status != "skipped" || saved.MemoryStatus != "consent_unavailable" {
+		t.Fatalf("prepared after save: calls=%d before=%d status=%d %s", calls, beforeCalls, savedResult.Code, savedResult.Body.String())
+	}
+	var persisted string
+	if err = ownerDB.QueryRowContext(ctx, `SELECT status FROM consultations WHERE id=$1 AND user_id=$2`, chat.ID, uid).Scan(&persisted); err != nil || persisted != "skipped" {
+		t.Fatalf("result not persisted: %q %v", persisted, err)
+	}
+	// The same prepared row must also block a fresh monthly review.
+	blockedReview := request("POST", "/reviews/monthly", `{"month":"2026-11"}`, logged.AccessToken)
+	if calls != beforeCalls || blockedReview.Code != http.StatusServiceUnavailable || !strings.Contains(blockedReview.Body.String(), `"error":"withdrawal_preparation_unconfirmed"`) {
+		t.Fatalf("preparation review: calls=%d before=%d status=%d %s", calls, beforeCalls, blockedReview.Code, blockedReview.Body.String())
+	}
 }

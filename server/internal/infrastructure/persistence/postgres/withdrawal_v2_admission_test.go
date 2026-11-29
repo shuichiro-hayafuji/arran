@@ -131,15 +131,15 @@ func TestWithdrawalV2AdmissionPreparation(t *testing.T) {
 	if _, err = r.prepareWithdrawalV2Admission(a, 701, ledger, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"); err == nil {
 		t.Fatal("different ID changed preparation")
 	}
-	// Preparation does not lock the user after commit. This is a limit of the
-	// candidate, not a guarantee that later send or acceptance is safe.
+	// The gate stays closed after preparation. This does not prove that older
+	// images, direct SQL, other hosts or unknown writers are fenced.
 	work, err := r.db.DB.BeginTx(a, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = lockActiveWithdrawalUser(a, work, 701); err != nil {
+	if err = lockActiveWithdrawalUser(a, work, 701); !errors.Is(err, identity.ErrWithdrawalPreparing) {
 		work.Rollback()
-		t.Fatalf("preparation unexpectedly reserves owner: %v", err)
+		t.Fatalf("prepared owner not gated: %v", err)
 	}
 	if err = work.Rollback(); err != nil {
 		t.Fatal(err)

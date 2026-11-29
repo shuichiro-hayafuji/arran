@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/shuichirohayafuji/spendable-today/server/internal/application"
 	"github.com/shuichirohayafuji/spendable-today/server/internal/consultation"
 )
 
@@ -32,6 +33,10 @@ func (h *handler) putWithdrawalRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.withdrawalRequests.RequestWithdrawal(r.Context()); err != nil {
+		if application.IsWithdrawalPreparing(err) {
+			writeError(w, http.StatusServiceUnavailable, "withdrawal_preparation_unconfirmed", "退会申し込みの状況を確認できません。サポートへお問い合わせください。")
+			return
+		}
 		if errors.Is(err, consultation.ErrRequestBusy) {
 			writeError(w, 409, "withdrawal_blocked", "現在の状態では退会を申し込めません。処理中の相談や再有効化済みの会員についてはお問い合わせください。")
 			return

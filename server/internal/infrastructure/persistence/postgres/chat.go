@@ -385,6 +385,7 @@ func (r *Repository) DuePurchaseOwners(ctx context.Context, now time.Time) ([]in
  AND (t.payload::jsonb->'pending_purchase'->>'recorded_at')::timestamptz <= $1::timestamptz - interval '6 hours'
 	 ) due JOIN users u ON u.id=due.user_id
 	 WHERE u.is_active AND NOT EXISTS(SELECT 1 FROM withdrawal_requests w WHERE w.user_id=u.id AND w.completed_at IS NULL)
+	 AND NOT EXISTS(SELECT 1 FROM evidence_intents e WHERE e.user_id=u.id AND e.format_version=2 AND e.kind='withdrawal_requested' AND e.state='prepared')
 	 ORDER BY due.user_id LIMIT 100`, now.UTC().Format(time.RFC3339))
 	if err != nil {
 		return nil, err

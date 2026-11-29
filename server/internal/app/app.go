@@ -51,7 +51,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	primary, source := modelClient(cfg, guardedUsageRecorder(repo), consentGate)
 	fallback := agent.MockClient{}
 	agents := agentadapter.NewWithFailureCheck(primary, fallback, source, func(err error) bool {
-		return errors.Is(err, consultation.ErrConsentRequired) || errors.Is(err, consultation.ErrConsentUnavailable) || errors.Is(err, consultation.ErrAIOutcomeUnknown)
+		return errors.Is(err, consultation.ErrConsentRequired) || errors.Is(err, consultation.ErrConsentUnavailable) || errors.Is(err, consultation.ErrAIOutcomeUnknown) || errors.Is(err, identity.ErrWithdrawalPreparing)
 	})
 	var chatAgent consultation.Agent
 	if !cfg.UseMockLLM {
@@ -144,6 +144,9 @@ func (c consentExecutor) Execute(ctx context.Context, fn func(context.Context) e
 		return fmt.Errorf("%w: completion record unavailable", consultation.ErrAIOutcomeUnknown)
 	}
 	if err != nil && !called {
+		if errors.Is(err, identity.ErrWithdrawalPreparing) {
+			return identity.ErrWithdrawalPreparing
+		}
 		if errors.Is(err, identity.ErrConsentRequired) || errors.Is(err, identity.ErrInvalidUser) {
 			return consultation.ErrConsentRequired
 		}
