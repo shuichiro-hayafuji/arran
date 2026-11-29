@@ -52,7 +52,7 @@ func (r *Repository) bindWithdrawalV2Attempt(ctx context.Context, p withdrawalV2
 			return errEvidenceIntentUnknown
 		}
 	} else {
-		result, err := tx.ExecContext(ctx, `UPDATE evidence_intents SET attempt_generation=$1,attempt_previous=$2,attempt_digest=$3 WHERE user_id=$4 AND operation_id=$5 AND format_version=2 AND state='prepared' AND attempt_generation IS NULL`, int64(e.Generation), e.Previous, e.Digest, user, p.OperationID)
+		result, err := tx.ExecContext(ctx, `UPDATE evidence_intents SET attempt_generation=$1,attempt_previous=$2,attempt_digest=$3 WHERE user_id=$4 AND operation_id=$5 AND format_version=2 AND state='prepared' AND attempt_generation IS NULL AND NOT EXISTS (SELECT 1 FROM withdrawal_v2_cancellations c WHERE c.user_id=$4 AND c.operation_id=$5)`, int64(e.Generation), e.Previous, e.Digest, user, p.OperationID)
 		if err != nil {
 			return errEvidenceIntentUnknown
 		}
@@ -77,10 +77,17 @@ func v2CompletionAfterRequest(completion, request restoreevidence.WithdrawalV2) 
 // readWithdrawalV2Attempt obtains the payload and fixed attempt in one
 // snapshot. lock=true is used only within the binding transaction.
 func readWithdrawalV2Attempt(ctx context.Context, q v2Queryer, user int64, owner, operation string, lock bool) (withdrawalV2Payload, *restoreevidence.WithdrawalV2, error) {
+	return readWithdrawalV2AttemptIncludingCancelled(ctx, q, user, owner, operation, lock, false)
+}
+
+func readWithdrawalV2AttemptIncludingCancelled(ctx context.Context, q v2Queryer, user int64, owner, operation string, lock, includeCancelled bool) (withdrawalV2Payload, *restoreevidence.WithdrawalV2, error) {
 	var p withdrawalV2Payload
 	var ref, previous, digest, reqPrevious, reqDigest sql.NullString
 	var generation, reqGeneration sql.NullInt64
 	query := `SELECT i.owner_id,i.ledger_id,i.operation_id,i.kind,i.request_time_utc,i.request_operation_id,i.attempt_generation,i.attempt_previous,i.attempt_digest,r.attempt_generation,r.attempt_previous,r.attempt_digest FROM evidence_intents i LEFT JOIN evidence_intents r ON r.user_id=i.user_id AND r.operation_id=i.request_operation_id AND r.format_version=2 AND r.state='prepared' AND r.kind='withdrawal_requested' AND r.owner_id=i.owner_id AND r.ledger_id=i.ledger_id AND r.request_time_utc=i.request_time_utc WHERE i.user_id=$1 AND i.operation_id=$2 AND i.owner_id=$3 AND i.format_version=2 AND i.state='prepared' AND (i.kind='withdrawal_requested' OR (i.kind='withdrawal_completed' AND r.operation_id IS NOT NULL))`
+	if !includeCancelled {
+		query += ` AND NOT EXISTS (SELECT 1 FROM withdrawal_v2_cancellations c WHERE c.user_id=i.user_id AND c.operation_id=i.operation_id)`
+	}
 	if lock {
 		query += ` FOR UPDATE OF i`
 	}

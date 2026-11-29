@@ -23,6 +23,9 @@ DO $$ BEGIN
     REVOKE INSERT, UPDATE, DELETE ON public.withdrawal_batch_health FROM arran_runtime;
     GRANT UPDATE (checked_at) ON public.withdrawal_batch_health TO arran_runtime;
   END IF;
+  IF to_regclass('public.withdrawal_v2_cancellations') IS NOT NULL THEN
+    REVOKE INSERT, UPDATE, DELETE ON public.withdrawal_v2_cancellations FROM arran_runtime;
+  END IF;
   IF to_regclass('public.evidence_intents') IS NOT NULL THEN
     -- The outbox protocol is not connected or audited yet.
     REVOKE INSERT, UPDATE, DELETE ON public.evidence_intents FROM arran_runtime;

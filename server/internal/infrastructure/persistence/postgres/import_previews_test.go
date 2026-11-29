@@ -216,7 +216,10 @@ func verifyPreviewMigration(t *testing.T, r *Repository) {
 	if _, err := r.db.DB.ExecContext(ctx, `CREATE VIEW withdrawal_requests AS SELECT 0::bigint AS user_id, NULL::timestamptz AS completed_at WHERE FALSE`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.db.DB.ExecContext(ctx, `CREATE VIEW evidence_intents AS SELECT 0::bigint AS user_id, 2::smallint AS format_version, ''::text AS kind, ''::text AS state WHERE FALSE`); err != nil {
+	if _, err := r.db.DB.ExecContext(ctx, `CREATE VIEW evidence_intents AS SELECT 0::bigint AS user_id, 2::smallint AS format_version, ''::text AS kind, ''::text AS state, ''::text AS operation_id, ''::text AS preparation_source, NULL::bigint AS attempt_generation, NULL::text AS attempt_previous, NULL::text AS attempt_digest, NULL::bigint AS event_generation, NULL::text AS event_digest, NULL::text AS request_operation_id WHERE FALSE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.db.DB.ExecContext(ctx, `CREATE VIEW withdrawal_v2_cancellations AS SELECT 0::bigint AS user_id, ''::text AS operation_id WHERE FALSE`); err != nil {
 		t.Fatal(err)
 	}
 	original, err := r.ImportTransactions(ctx, previewItems(t, "before-migration"))
@@ -224,6 +227,9 @@ func verifyPreviewMigration(t *testing.T, r *Repository) {
 		t.Fatal(err)
 	}
 	if _, err := r.db.DB.ExecContext(ctx, `DROP VIEW withdrawal_requests`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.db.DB.ExecContext(ctx, `DROP VIEW withdrawal_v2_cancellations`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.db.DB.ExecContext(ctx, `DROP VIEW evidence_intents`); err != nil {

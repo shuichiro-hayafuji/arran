@@ -385,7 +385,7 @@ func (r *Repository) DuePurchaseOwners(ctx context.Context, now time.Time) ([]in
  AND (t.payload::jsonb->'pending_purchase'->>'recorded_at')::timestamptz <= $1::timestamptz - interval '6 hours'
 	 ) due JOIN users u ON u.id=due.user_id
 	 WHERE u.is_active AND NOT EXISTS(SELECT 1 FROM withdrawal_requests w WHERE w.user_id=u.id AND w.completed_at IS NULL)
-	 AND NOT EXISTS(SELECT 1 FROM evidence_intents e WHERE e.user_id=u.id AND e.format_version=2 AND e.kind='withdrawal_requested' AND e.state='prepared')
+	 AND NOT EXISTS(SELECT 1 FROM evidence_intents e WHERE e.user_id=u.id AND e.format_version=2 AND e.kind='withdrawal_requested' AND e.state='prepared' AND NOT EXISTS (SELECT 1 FROM withdrawal_v2_cancellations c WHERE c.user_id=e.user_id AND c.operation_id=e.operation_id AND e.preparation_source='db_boundary' AND e.attempt_generation IS NULL AND e.attempt_previous IS NULL AND e.attempt_digest IS NULL AND e.event_generation IS NULL AND e.event_digest IS NULL AND NOT EXISTS (SELECT 1 FROM withdrawal_requests w2 WHERE w2.user_id=e.user_id) AND NOT EXISTS (SELECT 1 FROM evidence_intents child WHERE child.user_id=e.user_id AND child.request_operation_id=e.operation_id)))
 	 ORDER BY due.user_id LIMIT 100`, now.UTC().Format(time.RFC3339))
 	if err != nil {
 		return nil, err

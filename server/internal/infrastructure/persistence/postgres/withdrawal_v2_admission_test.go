@@ -254,14 +254,17 @@ func TestWithdrawalV2PreparationSourceMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err = r.db.DB.ExecContext(ctx, `DROP TABLE withdrawal_v2_cancellations`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = r.db.DB.ExecContext(ctx, `ALTER TABLE evidence_intents DROP COLUMN preparation_source`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = r.db.DB.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=25`); err != nil {
+	if _, err = r.db.DB.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version IN (25,26)`); err != nil {
 		t.Fatal(err)
 	}
 	p := withdrawalV2Payload{OwnerID: owner, LedgerID: "0123456789abcdef0123456789abcdef", OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: "withdrawal_requested", RequestedAt: "2020-01-01T00:00:00Z"}
-	if err = r.prepareWithdrawalV2(ctx, p); err != nil {
+	if _, err = r.db.DB.ExecContext(ctx, `INSERT INTO evidence_intents(user_id,owner_id,ledger_id,operation_id,kind,policy_version,format_version,request_time_utc) VALUES (701,$1,$2,$3,$4,'',2,$5)`, p.OwnerID, p.LedgerID, p.OperationID, p.Kind, p.RequestedAt); err != nil {
 		t.Fatal(err)
 	}
 	if err = Migrate(ctx, r.db.DB); err != nil {

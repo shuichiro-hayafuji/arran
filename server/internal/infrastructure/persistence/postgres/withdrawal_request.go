@@ -159,7 +159,7 @@ func lockActiveWithdrawalUser(ctx context.Context, tx *sql.Tx, userID int64) err
 // there is deliberately no timeout or automatic release of this fence.
 func withdrawalPreparationExists(ctx context.Context, tx *sql.Tx, userID int64) (bool, error) {
 	var preparing bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM evidence_intents WHERE user_id=$1 AND format_version=2 AND kind='withdrawal_requested' AND state='prepared')`, userID).Scan(&preparing)
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM evidence_intents e WHERE e.user_id=$1 AND e.format_version=2 AND e.kind='withdrawal_requested' AND e.state='prepared' AND NOT EXISTS (SELECT 1 FROM withdrawal_v2_cancellations c WHERE c.user_id=e.user_id AND c.operation_id=e.operation_id AND e.preparation_source='db_boundary' AND e.attempt_generation IS NULL AND e.attempt_previous IS NULL AND e.attempt_digest IS NULL AND e.event_generation IS NULL AND e.event_digest IS NULL AND NOT EXISTS (SELECT 1 FROM withdrawal_requests w WHERE w.user_id=e.user_id) AND NOT EXISTS (SELECT 1 FROM evidence_intents child WHERE child.user_id=e.user_id AND child.request_operation_id=e.operation_id)))`, userID).Scan(&preparing)
 	return preparing, err
 }
 

@@ -95,6 +95,7 @@ func TestRuntimeRoleChecksMigrationsWithoutDDL(t *testing.T) {
 	grant := strings.ReplaceAll(string(grantSQL), "SCHEMA public", "SCHEMA "+schema)
 	grant = strings.ReplaceAll(grant, "public.", schema+".")
 	grant = strings.ReplaceAll(grant, "arran_runtime", runtimeRole)
+	exec("DROP TABLE " + schema + ".withdrawal_v2_cancellations")
 	exec("DROP TABLE " + schema + ".evidence_intents")
 	exec("DROP TRIGGER users_evidence_owner_id_immutable ON " + schema + ".users")
 	exec("ALTER TABLE " + schema + ".users DROP COLUMN evidence_owner_id")
@@ -158,6 +159,15 @@ func TestRuntimeRoleChecksMigrationsWithoutDDL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
+	for _, tc := range []struct {
+		privilege string
+		want      bool
+	}{{"SELECT", true}, {"INSERT", false}, {"UPDATE", false}, {"DELETE", false}} {
+		var allowed bool
+		if err := admin.QueryRowContext(ctx, "SELECT has_table_privilege($1,$2,$3)", runtimeRole, schema+".withdrawal_v2_cancellations", tc.privilege).Scan(&allowed); err != nil || allowed != tc.want {
+			t.Fatalf("cancellation %s privilege: %v %v", tc.privilege, allowed, err)
+		}
+	}
 	exec("BEGIN; SET LOCAL search_path TO " + schema + "; INSERT INTO users(id,username,password_hash) VALUES(703,'role-check','synthetic'); COMMIT")
 	if _, err := r.db.DB.ExecContext(ctx, "INSERT INTO users(username,password_hash,evidence_owner_id) VALUES('forged','x','0123456789abcdef0123456789abcdef')"); err == nil {
 		t.Fatal("runtime inserted an arbitrary evidence identity")

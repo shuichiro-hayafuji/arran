@@ -94,7 +94,7 @@ func readBoundaryPreparation(ctx context.Context, q v2Queryer, userID int64, led
 	var owner, source, state, policy string
 	var version int
 	var related, requestRef sql.NullString
-	err := q.QueryRowContext(ctx, `SELECT i.owner_id,i.ledger_id,i.operation_id,i.kind,i.request_time_utc,i.request_operation_id,i.related_operation_id,i.policy_version,i.format_version,i.state,i.preparation_source,u.evidence_owner_id FROM evidence_intents i JOIN users u ON u.id=i.user_id WHERE i.user_id=$1 AND i.operation_id=$2`, userID, operation).Scan(&p.OwnerID, &p.LedgerID, &p.OperationID, &p.Kind, &p.RequestedAt, &requestRef, &related, &policy, &version, &state, &source, &owner)
+	err := q.QueryRowContext(ctx, `SELECT i.owner_id,i.ledger_id,i.operation_id,i.kind,i.request_time_utc,i.request_operation_id,i.related_operation_id,i.policy_version,i.format_version,i.state,i.preparation_source,u.evidence_owner_id FROM evidence_intents i JOIN users u ON u.id=i.user_id WHERE i.user_id=$1 AND i.operation_id=$2 AND NOT EXISTS (SELECT 1 FROM withdrawal_v2_cancellations c WHERE c.user_id=i.user_id AND c.operation_id=i.operation_id)`, userID, operation).Scan(&p.OwnerID, &p.LedgerID, &p.OperationID, &p.Kind, &p.RequestedAt, &requestRef, &related, &policy, &version, &state, &source, &owner)
 	if err == sql.ErrNoRows {
 		return withdrawalV2Payload{}, false, nil
 	}
