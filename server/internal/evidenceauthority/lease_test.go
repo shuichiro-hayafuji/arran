@@ -111,7 +111,7 @@ func TestAuthorityAndLeaseFailClosed(t *testing.T) {
 	client := l.Client()
 	otherLedger := "11111111111111111111111111111111"
 	yes := true
-	for _, keyName := range []string{"HEAD#" + otherLedger, "EVENT#" + otherLedger + "#00000000000000000001", "OP#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "FINISH#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "WITHDRAW#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} {
+	for _, keyName := range []string{"HEAD#" + otherLedger, "EVENT#" + otherLedger + "#00000000000000000001", "OP#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "FINISH#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "WITHDRAW#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "STATE#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} {
 		if _, err := client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &c.Table, Key: key(keyName), ConsistentRead: &yes}); err == nil {
 			t.Fatal("other ledger read accepted")
 		}

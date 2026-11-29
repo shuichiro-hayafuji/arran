@@ -147,7 +147,7 @@ func (f *FencedClient) permittedKey(values map[string]types.AttributeValue) bool
 	if v.Value == "HEAD#"+id {
 		return true
 	}
-	for _, prefix := range []string{"EVENT#" + id + "#", "OP#" + id + "#", "FINISH#" + id + "#", "WITHDRAW#" + id + "#"} {
+	for _, prefix := range []string{"EVENT#" + id + "#", "OP#" + id + "#", "FINISH#" + id + "#", "WITHDRAW#" + id + "#", "STATE#" + id + "#"} {
 		if strings.HasPrefix(v.Value, prefix) && len(v.Value) > len(prefix) {
 			return true
 		}
