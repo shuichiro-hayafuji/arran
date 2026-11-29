@@ -13,7 +13,7 @@ func TestEvidenceOwnerMigration(t *testing.T) {
 	r := openReconciliationRepository(t)
 	ctx := context.Background()
 	// Reconstruct the immediately preceding version with existing owners.
-	for _, q := range []string{`DROP TABLE withdrawal_v2_cancellations`, `DROP TABLE evidence_intents`, `DROP TRIGGER users_evidence_owner_id_immutable ON users`, `ALTER TABLE users DROP COLUMN evidence_owner_id`, `DROP FUNCTION prevent_evidence_owner_id_change()`, `DELETE FROM schema_migrations WHERE version IN (21,22,23,24,25,26)`} {
+	for _, q := range []string{`DROP TABLE withdrawal_admission_candidates`, `DROP TABLE evidence_operation_namespace`, `DROP TABLE withdrawal_v2_cancellations`, `DROP TABLE evidence_intents`, `DROP TRIGGER users_evidence_owner_id_immutable ON users`, `ALTER TABLE users DROP COLUMN evidence_owner_id`, `DROP FUNCTION prevent_evidence_owner_id_change()`, `DELETE FROM schema_migrations WHERE version IN (21,22,23,24,25,26,27)`} {
 		if _, err := r.db.DB.ExecContext(ctx, q); err != nil {
 			t.Fatal(err)
 		}

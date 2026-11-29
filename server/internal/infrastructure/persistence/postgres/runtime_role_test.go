@@ -95,8 +95,10 @@ func TestRuntimeRoleChecksMigrationsWithoutDDL(t *testing.T) {
 	grant := strings.ReplaceAll(string(grantSQL), "SCHEMA public", "SCHEMA "+schema)
 	grant = strings.ReplaceAll(grant, "public.", schema+".")
 	grant = strings.ReplaceAll(grant, "arran_runtime", runtimeRole)
+	exec("DROP TABLE " + schema + ".withdrawal_admission_candidates")
 	exec("DROP TABLE " + schema + ".withdrawal_v2_cancellations")
 	exec("DROP TABLE " + schema + ".evidence_intents")
+	exec("DROP TABLE " + schema + ".evidence_operation_namespace")
 	exec("DROP TRIGGER users_evidence_owner_id_immutable ON " + schema + ".users")
 	exec("ALTER TABLE " + schema + ".users DROP COLUMN evidence_owner_id")
 	exec("DROP FUNCTION " + schema + ".prevent_evidence_owner_id_change()")
@@ -166,6 +168,12 @@ func TestRuntimeRoleChecksMigrationsWithoutDDL(t *testing.T) {
 		var allowed bool
 		if err := admin.QueryRowContext(ctx, "SELECT has_table_privilege($1,$2,$3)", runtimeRole, schema+".withdrawal_v2_cancellations", tc.privilege).Scan(&allowed); err != nil || allowed != tc.want {
 			t.Fatalf("cancellation %s privilege: %v %v", tc.privilege, allowed, err)
+		}
+		if err := admin.QueryRowContext(ctx, "SELECT has_table_privilege($1,$2,$3)", runtimeRole, schema+".withdrawal_admission_candidates", tc.privilege).Scan(&allowed); err != nil || allowed != tc.want {
+			t.Fatalf("admission candidate %s privilege: %v %v", tc.privilege, allowed, err)
+		}
+		if err := admin.QueryRowContext(ctx, "SELECT has_table_privilege($1,$2,$3)", runtimeRole, schema+".evidence_operation_namespace", tc.privilege).Scan(&allowed); err != nil || allowed != tc.want {
+			t.Fatalf("operation namespace %s privilege: %v %v", tc.privilege, allowed, err)
 		}
 	}
 	exec("BEGIN; SET LOCAL search_path TO " + schema + "; INSERT INTO users(id,username,password_hash) VALUES(703,'role-check','synthetic'); COMMIT")

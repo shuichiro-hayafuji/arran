@@ -47,6 +47,7 @@ var migrations = []struct {
 	{version: 24, file: "024_withdrawal_v2_attempts.sql"},
 	{version: 25, file: "025_withdrawal_preparation_source.sql"},
 	{version: 26, file: "026_withdrawal_v2_cancellations.sql"},
+	{version: 27, file: "027_withdrawal_admission_candidate.sql"},
 }
 
 func openDatabase(ctx context.Context, url string, prepare func(context.Context, *sql.DB) error) (*database, error) {
@@ -115,7 +116,9 @@ func checkSchema(ctx context.Context, db *sql.DB) error {
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {
-	tx, err := db.BeginTx(ctx, nil)
+	// Migrations take relation locks before backfills; READ COMMITTED ensures
+	// each later statement sees writers that committed while the lock waited.
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}

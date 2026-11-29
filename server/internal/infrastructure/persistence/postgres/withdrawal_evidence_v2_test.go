@@ -22,7 +22,7 @@ func TestWithdrawalEvidenceV2Persistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Reconstruct the real pre-v23 schema, retain a v1 row and migrate in place.
-	for _, q := range []string{`DROP TABLE withdrawal_v2_cancellations`, `ALTER TABLE evidence_intents DROP COLUMN preparation_source, DROP COLUMN request_operation_id, DROP COLUMN request_time_utc, DROP COLUMN format_version`, `DELETE FROM schema_migrations WHERE version IN (23,24,25,26)`} {
+	for _, q := range []string{`DROP TABLE withdrawal_admission_candidates`, `DROP TRIGGER evidence_intent_reserve_operation ON evidence_intents`, `DROP TRIGGER evidence_intent_identity_immutable ON evidence_intents`, `DROP TABLE evidence_operation_namespace`, `DROP TABLE withdrawal_v2_cancellations`, `ALTER TABLE evidence_intents DROP COLUMN preparation_source, DROP COLUMN request_operation_id, DROP COLUMN request_time_utc, DROP COLUMN format_version`, `DELETE FROM schema_migrations WHERE version IN (23,24,25,26,27)`} {
 		if _, err = r.db.DB.ExecContext(ctx, q); err != nil {
 			t.Fatal(err)
 		}

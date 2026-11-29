@@ -26,6 +26,12 @@ DO $$ BEGIN
   IF to_regclass('public.withdrawal_v2_cancellations') IS NOT NULL THEN
     REVOKE INSERT, UPDATE, DELETE ON public.withdrawal_v2_cancellations FROM arran_runtime;
   END IF;
+  IF to_regclass('public.withdrawal_admission_candidates') IS NOT NULL THEN
+    REVOKE INSERT, UPDATE, DELETE ON public.withdrawal_admission_candidates FROM arran_runtime;
+  END IF;
+  IF to_regclass('public.evidence_operation_namespace') IS NOT NULL THEN
+    REVOKE INSERT, UPDATE, DELETE ON public.evidence_operation_namespace FROM arran_runtime;
+  END IF;
   IF to_regclass('public.evidence_intents') IS NOT NULL THEN
     -- The outbox protocol is not connected or audited yet.
     REVOKE INSERT, UPDATE, DELETE ON public.evidence_intents FROM arran_runtime;

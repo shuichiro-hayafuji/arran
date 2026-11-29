@@ -254,13 +254,19 @@ func TestWithdrawalV2PreparationSourceMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err = r.db.DB.ExecContext(ctx, `DROP TABLE withdrawal_admission_candidates`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `DROP TRIGGER evidence_intent_reserve_operation ON evidence_intents; DROP TRIGGER evidence_intent_identity_immutable ON evidence_intents; DROP TABLE evidence_operation_namespace`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = r.db.DB.ExecContext(ctx, `DROP TABLE withdrawal_v2_cancellations`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = r.db.DB.ExecContext(ctx, `ALTER TABLE evidence_intents DROP COLUMN preparation_source`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = r.db.DB.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version IN (25,26)`); err != nil {
+	if _, err = r.db.DB.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version IN (25,26,27)`); err != nil {
 		t.Fatal(err)
 	}
 	p := withdrawalV2Payload{OwnerID: owner, LedgerID: "0123456789abcdef0123456789abcdef", OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: "withdrawal_requested", RequestedAt: "2020-01-01T00:00:00Z"}
