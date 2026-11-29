@@ -63,7 +63,7 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 	}
 	defer tx.Rollback()
 	// Lock against phantoms and concurrent writes, not as a claim of external isolation.
-	tables := []string{"users", "auth_sessions", "ai_user_consents", "ai_consent_policy_versions", "ai_consent_inflight", "consent_withdrawal_candidates", "consent_withdrawal_drains", "ai_usage_operations", "chat_requests", "admin_notifications", "sync_consultation_reservations", "withdrawal_requests", "evidence_intents", "evidence_operation_namespace", "withdrawal_v2_cancellations", "withdrawal_admission_candidates", "withdrawal_admission_attempts", "withdrawal_admission_confirmations", "withdrawal_materialization_candidates", "withdrawal_completion_candidates", "withdrawal_completion_attempts", "restore_candidate_runs"}
+	tables := []string{"users", "auth_sessions", "ai_user_consents", "ai_consent_policy_versions", "ai_consent_inflight", "consent_withdrawal_candidates", "consent_withdrawal_drains", "consent_external_intents", "ai_usage_operations", "chat_requests", "admin_notifications", "sync_consultation_reservations", "withdrawal_requests", "evidence_intents", "evidence_operation_namespace", "withdrawal_v2_cancellations", "withdrawal_admission_candidates", "withdrawal_admission_attempts", "withdrawal_admission_confirmations", "withdrawal_materialization_candidates", "withdrawal_completion_candidates", "withdrawal_completion_attempts", "restore_candidate_runs"}
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout='5s'`); err != nil {
 		return fail()
 	}
@@ -75,6 +75,12 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 		if tx.QueryRowContext(ctx, `SELECT relrowsecurity OR relforcerowsecurity FROM pg_class WHERE oid=to_regclass($1) AND relkind='r'`, table).Scan(&unsafe) != nil || unsafe {
 			return fail()
 		}
+	}
+	// External-first intent restore/reconciliation is not implemented. Never
+	// publish a local plan that silently drops one, even if already witnessed.
+	var externalIntent bool
+	if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM consent_external_intents)`).Scan(&externalIntent) != nil || externalIntent {
+		return fail()
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT id,evidence_owner_id,is_active FROM users ORDER BY evidence_owner_id`)
 	if err != nil {
@@ -437,6 +443,10 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 			return fail()
 		}
 	}
+	// Flush deferred constraint triggers before re-reading the complete result.
+	if _, err = tx.ExecContext(ctx, `SET CONSTRAINTS ALL IMMEDIATE`); err != nil {
+		return fail()
+	}
 	if tx.QueryRowContext(ctx, `SELECT candidate_id,ledger_id,head_generation,head_digest,plan_digest FROM restore_candidate_runs WHERE run_id=$1`, in.RunID).Scan(&candidate, &ledger, &generation, &headDigest, &planDigest) != nil || candidate != in.CandidateID || ledger != in.Head.LedgerID || generation != int64(in.Head.Generation) || headDigest != in.Head.Digest || planDigest != digest {
 		return fail()
 	}
@@ -483,6 +493,10 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 				return fail()
 			}
 		}
+	}
+	// Table locks do not block triggers running inside this transaction.
+	if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM consent_external_intents)`).Scan(&externalIntent) != nil || externalIntent {
+		return fail()
 	}
 	if err = tx.Commit(); err != nil {
 		return fmt.Errorf("restore candidate outcome unconfirmed: %w", errEvidenceIntentUnknown)

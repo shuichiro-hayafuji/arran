@@ -116,6 +116,24 @@ func fenceMarker(s DynamoStore, owner, operation, kind string, generation uint64
 	return &types.Put{TableName: &s.Table, ConditionExpression: &condition, Item: map[string]types.AttributeValue{"pk": stringValue("FENCED#" + s.LedgerID + "#" + operation), "owner_id": stringValue(owner), "kind": stringValue(kind), "generation": numberValue(generation), "digest": stringValue(digest), "format_version": numberValue(version)}}
 }
 
+// ConfirmConsentStop checks the exact immutable marker written together with
+// the withdrawal event. It cannot establish IAM isolation or old-writer exclusion.
+func (s DynamoStore) ConfirmConsentStop(ctx context.Context, e Entry) error {
+	if !s.valid() || e.LedgerID != s.LedgerID || !validID(e.OwnerID) || !validID(e.OperationID) || e.Kind != "consent_withdrawn" || e.Generation == 0 || e.Digest != Digest(e) {
+		return ErrUnknown
+	}
+	key := "REVOKED#" + s.LedgerID + "#" + e.OwnerID
+	out, err := s.Client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &s.Table, Key: pk(key), ConsistentRead: boolptr(true)})
+	if err != nil || out == nil || len(out.Item) != 5 || !matchesV2Strings(out.Item, map[string]string{"pk": key, "owner_id": e.OwnerID, "operation_id": e.OperationID, "digest": e.Digest}) {
+		return ErrUnknown
+	}
+	g, ok := out.Item["generation"].(*types.AttributeValueMemberN)
+	if !ok || g == nil || g.Value != fmt.Sprint(e.Generation) {
+		return ErrUnknown
+	}
+	return nil
+}
+
 func (s DynamoStore) confirmFence(ctx context.Context, owner, operation, kind string, generation uint64, digest string, version uint64) error {
 	if !s.valid() || !validID(owner) || !validID(operation) || generation == 0 || !validDigest(digest) {
 		return ErrUnknown

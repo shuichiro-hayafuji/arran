@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -137,6 +138,15 @@ func TestRestoreCandidateReapply(t *testing.T) {
 	exec(`ALTER TABLE ai_user_consents DISABLE TRIGGER protect_unwitnessed_consent_withdrawal`)
 	exec(`INSERT INTO ai_user_consents(user_id,granted_version) VALUES(701,'v1'),(702,'v1')`)
 	exec(`ALTER TABLE ai_user_consents ENABLE TRIGGER protect_unwitnessed_consent_withdrawal`)
+	// External-first intent recovery is not implemented, including witnessed
+	// intents. Its presence must stop restore rather than be silently ignored.
+	exec(`INSERT INTO consent_external_intents(user_id,operation_id,owner_id,ledger_id,policy_version,requested_policy_version) VALUES(701,$1,$2,$3,'v1','v1')`, c1.OperationID, owner, ledger)
+	if r.reapplyRestoreCandidate(base, input) == nil {
+		t.Fatal("restore ignored external-first consent intent")
+	}
+	exec(`ALTER TABLE consent_external_intents DISABLE TRIGGER consent_external_intents_immutable`)
+	exec(`DELETE FROM consent_external_intents WHERE user_id=701`)
+	exec(`ALTER TABLE consent_external_intents ENABLE TRIGGER consent_external_intents_immutable`)
 
 	bad := input
 	bad.CandidateID = "55555555555555555555555555555555"
@@ -427,6 +437,25 @@ func TestRestoreCandidateReapply(t *testing.T) {
 	}
 	exec(`DROP TRIGGER tamper_other_withdrawal ON restore_candidate_runs`)
 	exec(`DROP FUNCTION tamper_other_withdrawal()`)
+	for _, deferred := range []bool{false, true} {
+		exec(`CREATE FUNCTION tamper_external_intent() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO consent_external_intents(user_id,operation_id,owner_id,ledger_id,policy_version,requested_policy_version) SELECT user_id,operation_id,owner_id,ledger_id,policy_version,policy_version FROM evidence_intents WHERE user_id=701 AND operation_id='11111111111111111111111111111111'; RETURN NEW; END $$`)
+		if deferred {
+			exec(`CREATE CONSTRAINT TRIGGER tamper_external_intent AFTER INSERT ON restore_candidate_runs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION tamper_external_intent()`)
+		} else {
+			exec(`CREATE TRIGGER tamper_external_intent AFTER INSERT ON restore_candidate_runs FOR EACH ROW EXECUTE FUNCTION tamper_external_intent()`)
+		}
+		if r.reapplyRestoreCandidate(base, input) == nil {
+			t.Fatalf("trigger external intent accepted (deferred=%v)", deferred)
+		}
+		var intents, runs int
+		var granted sql.NullString
+		var pending bool
+		if err = r.db.QueryRow(`SELECT (SELECT count(*) FROM consent_external_intents),(SELECT count(*) FROM restore_candidate_runs),is_active,(SELECT count(*) FROM auth_sessions WHERE user_id=701),(SELECT granted_version FROM ai_user_consents WHERE user_id=701),(SELECT withdrawal_pending FROM ai_user_consents WHERE user_id=701) FROM users WHERE id=701`).Scan(&intents, &runs, &active, &sessions, &granted, &pending); err != nil || intents != 0 || runs != 0 || !active || sessions != 1 || !granted.Valid || granted.String != "v1" || pending {
+			t.Fatalf("external intent trigger rollback failed (deferred=%v): %v", deferred, err)
+		}
+		exec(`DROP TRIGGER tamper_external_intent ON restore_candidate_runs`)
+		exec(`DROP FUNCTION tamper_external_intent()`)
+	}
 	exec(`CREATE FUNCTION tamper_second_run() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO restore_candidate_runs(run_id,candidate_id,ledger_id,head_generation,head_digest,plan_digest) VALUES(repeat('9',32),repeat('8',32),NEW.ledger_id,NEW.head_generation,NEW.head_digest,NEW.plan_digest); RETURN NEW; END $$`)
 	exec(`CREATE TRIGGER tamper_second_run AFTER INSERT ON restore_candidate_runs FOR EACH ROW WHEN (NEW.run_id = '33333333333333333333333333333333') EXECUTE FUNCTION tamper_second_run()`)
 	if r.reapplyRestoreCandidate(base, input) == nil {

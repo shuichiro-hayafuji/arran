@@ -38,6 +38,9 @@ DO $$ BEGIN
   IF to_regclass('public.consent_withdrawal_candidates') IS NOT NULL THEN
     REVOKE INSERT, UPDATE, DELETE ON public.consent_withdrawal_candidates FROM arran_runtime;
   END IF;
+  IF to_regclass('public.consent_external_intents') IS NOT NULL THEN
+    REVOKE INSERT, UPDATE, DELETE ON public.consent_external_intents FROM arran_runtime;
+  END IF;
   IF to_regclass('public.restore_candidate_runs') IS NOT NULL THEN
     REVOKE INSERT, UPDATE, DELETE ON public.restore_candidate_runs FROM arran_runtime;
   END IF;

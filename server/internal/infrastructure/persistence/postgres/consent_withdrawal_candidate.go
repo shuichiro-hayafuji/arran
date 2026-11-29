@@ -26,6 +26,12 @@ func (r *Repository) beginConsentWithdrawalCandidate(ctx context.Context, user i
 	if tx.QueryRowContext(ctx, `SELECT evidence_owner_id,is_active FROM users WHERE id=$1 FOR UPDATE`, user).Scan(&owner, &active) != nil || !evidenceIDPattern.MatchString(owner) {
 		return errEvidenceIntentUnknown
 	}
+	// Applies to both new and retried legacy candidates; coexistence with an
+	// external-first intent must never resume through the old path.
+	var external bool
+	if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM consent_external_intents WHERE user_id=$1)`, user).Scan(&external) != nil || external {
+		return errEvidenceIntentUnknown
+	}
 	var storedOwner, storedLedger, storedVersion, requestedVersion string
 	err = tx.QueryRowContext(ctx, `SELECT owner_id,ledger_id,policy_version,requested_policy_version FROM consent_withdrawal_candidates WHERE user_id=$1 AND operation_id=$2`, user, operation).Scan(&storedOwner, &storedLedger, &storedVersion, &requestedVersion)
 	exists := err == nil

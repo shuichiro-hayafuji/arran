@@ -92,7 +92,7 @@ func (w *evidenceWriterCandidate) reconcile(ctx context.Context, kind, operation
 			return errEvidenceIntentUnknown
 		}
 		var version string
-		if kind == "consent_withdrawn" && w.repo.db.DB.QueryRowContext(ctx, `SELECT requested_policy_version FROM consent_withdrawal_candidates WHERE user_id=$1 AND operation_id=$2 AND owner_id=$3 AND ledger_id=$4`, user, operation, owner, in.Expected.LedgerID).Scan(&version) != nil {
+		if kind == "consent_withdrawn" && w.repo.db.DB.QueryRowContext(ctx, `SELECT requested_policy_version FROM consent_withdrawal_candidates c WHERE c.user_id=$1 AND c.operation_id=$2 AND c.owner_id=$3 AND c.ledger_id=$4 AND NOT EXISTS (SELECT 1 FROM consent_external_intents e WHERE e.user_id=c.user_id)`, user, operation, owner, in.Expected.LedgerID).Scan(&version) != nil {
 			return errEvidenceIntentUnknown
 		}
 		s, err := w.session(ctx, in.Expected.LedgerID)

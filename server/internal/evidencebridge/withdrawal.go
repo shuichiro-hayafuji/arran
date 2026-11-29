@@ -94,6 +94,15 @@ func (a *borrowedV1Authority) ConfirmConsentDrain(ctx context.Context, l evidenc
 	}
 	return s.owner.ConfirmConsentDrain(ctx, s, e)
 }
+
+// ConfirmConsentStop verifies the marker through the same held session.
+func (a *borrowedV1Authority) ConfirmConsentStop(ctx context.Context, l evidenceflow.Lease, e restoreevidence.Entry) error {
+	s, err := a.unwrap(ctx, l)
+	if err != nil || s.store.ConfirmConsentStop(ctx, e) != nil || s.Valid(ctx) != nil {
+		return evidenceflow.ErrUnconfirmed
+	}
+	return nil
+}
 func (s *WithdrawalSession) Valid(ctx context.Context) error {
 	if s == nil || s.lease == nil {
 		return evidenceflow.ErrUnconfirmed

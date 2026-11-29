@@ -22,6 +22,7 @@ psql "$DATABASE_URL" -c '\\dt'
 | `ai_consent_policy_lock` | 版変更と送信許可の排他制御 | singleton。runtimeは共有ロックを取得可能 |
 | `ai_user_consents` | 利用者別の同意と撤回保留 | `user_id`主キー、版と撤回状態 |
 | `ai_consent_inflight` | 開始が許可された未完了の外部送信 | ランダムなID主キー、所有者FK、明示終了まで保持 |
+| `consent_external_intents` | 未接続の外部先行・同意撤回 intent | 利用者ごとに1件。固定操作と所有者を保持し、受付・同意変更を意味しない。runtime は書込み不可 |
 | `auth_sessions` | 失効可能なセッション | トークンのSHA-256、user_id、期限、資格情報スナップショット |
 | `auth_attempts` | 共有ログイン回数制限 | ハッシュ化キー、回数、期間終端 |
 | `schema_migrations` | 適用済みスキーマバージョン | `version` 主キー |
