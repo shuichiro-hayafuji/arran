@@ -32,7 +32,7 @@ func (s DynamoStore) AppendOwnerFenced(ctx context.Context, expected Head, e Ent
 		parent = &relatedFence{owner: e.OwnerID, operation: e.RelatedOperationID, kind: "send_started", generation: start.Generation, digest: start.Digest, version: 1}
 	}
 	copyStore.related = parent
-	copyStore.Client = ownerTransactionClient{DynamoAPI: s.Client, update: u, marker: fenceMarker(s, e.OwnerID, e.OperationID, e.Kind, e.Generation, e.Digest, 1), parent: parent, table: s.Table, ledger: s.LedgerID}
+	copyStore.Client = ownerTransactionClient{DynamoAPI: s.Client, update: u, marker: fenceMarker(s, e.OwnerID, e.OperationID, e.Kind, e.Generation, e.Digest, 1), parent: parent, table: s.Table, ledger: s.LedgerID, v1: &e}
 	return copyStore.appendV1(ctx, expected, e)
 }
 
@@ -79,6 +79,7 @@ type ownerTransactionClient struct {
 	marker        *types.Put
 	parent        *relatedFence
 	table, ledger string
+	v1            *Entry
 }
 
 type relatedFence struct {
@@ -91,7 +92,18 @@ func (c ownerTransactionClient) TransactWriteItems(ctx context.Context, in *dyna
 		return nil, ErrUnknown
 	}
 	copyInput := *in
-	copyInput.TransactItems = append(append([]types.TransactWriteItem(nil), in.TransactItems...), types.TransactWriteItem{Put: c.marker}, types.TransactWriteItem{Update: c.update})
+	copyInput.TransactItems = append([]types.TransactWriteItem(nil), in.TransactItems...)
+	if c.v1 != nil {
+		key := "REVOKED#" + c.ledger + "#" + c.v1.OwnerID
+		condition := "attribute_not_exists(pk)"
+		switch c.v1.Kind {
+		case "consent_withdrawn":
+			copyInput.TransactItems = append(copyInput.TransactItems, types.TransactWriteItem{Put: &types.Put{TableName: &c.table, ConditionExpression: &condition, Item: map[string]types.AttributeValue{"pk": stringValue(key), "owner_id": stringValue(c.v1.OwnerID), "operation_id": stringValue(c.v1.OperationID), "generation": numberValue(c.v1.Generation), "digest": stringValue(c.v1.Digest)}}})
+		case "consent_granted", "send_started":
+			copyInput.TransactItems = append(copyInput.TransactItems, types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{TableName: &c.table, Key: pk(key), ConditionExpression: &condition}})
+		}
+	}
+	copyInput.TransactItems = append(copyInput.TransactItems, types.TransactWriteItem{Put: c.marker}, types.TransactWriteItem{Update: c.update})
 	if c.parent != nil {
 		condition := "owner_id = :owner AND #kind = :kind AND #generation = :generation AND digest = :digest AND format_version = :version"
 		copyInput.TransactItems = append(copyInput.TransactItems, types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{TableName: &c.table, Key: pk("FENCED#" + c.ledger + "#" + c.parent.operation), ConditionExpression: &condition, ExpressionAttributeNames: map[string]string{"#kind": "kind", "#generation": "generation"}, ExpressionAttributeValues: map[string]types.AttributeValue{":owner": stringValue(c.parent.owner), ":kind": stringValue(c.parent.kind), ":generation": numberValue(c.parent.generation), ":digest": stringValue(c.parent.digest), ":version": numberValue(c.parent.version)}}})

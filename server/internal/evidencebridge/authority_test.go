@@ -54,10 +54,14 @@ func (d *stubDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWrit
 		d.token = in.TransactItems[0].Put.Item["token"].(*types.AttributeValueMemberS).Value
 		return &dynamodb.TransactWriteItemsOutput{}, nil
 	}
-	if len(in.TransactItems) != 6 || in.TransactItems[3].Put == nil || in.TransactItems[4].Update == nil || in.TransactItems[5].ConditionCheck == nil {
+	if len(in.TransactItems) != 7 || in.TransactItems[3].ConditionCheck == nil || in.TransactItems[4].Put == nil || in.TransactItems[5].Update == nil || in.TransactItems[6].ConditionCheck == nil {
 		return nil, errors.New("missing state or lease")
 	}
-	u := in.TransactItems[4].Update
+	guard := in.TransactItems[3].ConditionCheck
+	if *guard.ConditionExpression != "attribute_not_exists(pk)" || d.rows[guard.Key["pk"].(*types.AttributeValueMemberS).Value] != nil {
+		return nil, errors.New("revoked")
+	}
+	u := in.TransactItems[5].Update
 	k := u.Key["pk"].(*types.AttributeValueMemberS).Value
 	if d.rows[k] == nil {
 		return nil, errors.New("unknown owner state")

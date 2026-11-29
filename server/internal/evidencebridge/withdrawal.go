@@ -11,6 +11,7 @@ import (
 // WithdrawalSession is an unconnected adapter for a single held lease. Its
 // caller owns recovery and release. This does not establish AWS trust.
 type WithdrawalSession struct {
+	owner *Authority
 	lease *evidenceauthority.Lease
 	store restoreevidence.DynamoStore
 }
@@ -23,7 +24,75 @@ func (a *Authority) AcquireWithdrawal(ctx context.Context, ledger string) (*With
 	if err != nil || lease == nil {
 		return nil, evidenceflow.ErrUnconfirmed
 	}
-	return &WithdrawalSession{lease: lease, store: restoreevidence.DynamoStore{Client: lease.Client(), Table: a.table, LedgerID: a.ledger}}, nil
+	return &WithdrawalSession{owner: a, lease: lease, store: restoreevidence.DynamoStore{Client: lease.Client(), Table: a.table, LedgerID: a.ledger}}, nil
+}
+
+// V1Authority borrows the held lease for v1 reconciliation. The borrow's
+// Release validates but never releases the shared lease. The caller must
+// serialize use, retain the owning session and handle crash recovery.
+func (s *WithdrawalSession) V1Authority() evidenceflow.Authority {
+	return &borrowedV1Authority{session: s}
+}
+
+type borrowedV1Authority struct{ session *WithdrawalSession }
+type borrowedV1Lease struct {
+	owner *borrowedV1Authority
+	v1    *session
+}
+
+func (l *borrowedV1Lease) Valid(ctx context.Context) error {
+	if l == nil || l.owner == nil || l.owner.session == nil || l.v1 == nil {
+		return evidenceflow.ErrUnconfirmed
+	}
+	return l.owner.session.Valid(ctx)
+}
+func (l *borrowedV1Lease) Release(ctx context.Context) error { return l.Valid(ctx) }
+func (l *borrowedV1Lease) ConfirmOperation(ctx context.Context, e restoreevidence.Entry) (restoreevidence.Entry, error) {
+	if l.Valid(ctx) != nil {
+		return restoreevidence.Entry{}, evidenceflow.ErrUnconfirmed
+	}
+	return l.v1.ConfirmOperation(ctx, e)
+}
+func (a *borrowedV1Authority) Acquire(ctx context.Context, e restoreevidence.Entry) (evidenceflow.Lease, error) {
+	if a == nil || a.session == nil || a.session.owner == nil || e.LedgerID != a.session.owner.ledger || a.session.Valid(ctx) != nil {
+		return nil, evidenceflow.ErrUnconfirmed
+	}
+	return &borrowedV1Lease{owner: a, v1: &session{owner: a.session.owner, lease: a.session.lease, store: a.session.store}}, nil
+}
+func (a *borrowedV1Authority) unwrap(ctx context.Context, l evidenceflow.Lease) (*session, error) {
+	b, ok := l.(*borrowedV1Lease)
+	if !ok || b == nil || b.owner != a || b.Valid(ctx) != nil {
+		return nil, evidenceflow.ErrUnconfirmed
+	}
+	return b.v1, nil
+}
+func (a *borrowedV1Authority) Lookup(ctx context.Context, l evidenceflow.Lease, e restoreevidence.Entry) (evidenceflow.Lookup, restoreevidence.Entry, error) {
+	s, err := a.unwrap(ctx, l)
+	if err != nil {
+		return evidenceflow.Unknown, restoreevidence.Entry{}, err
+	}
+	return s.owner.Lookup(ctx, s, e)
+}
+func (a *borrowedV1Authority) Head(ctx context.Context, l evidenceflow.Lease) (restoreevidence.Head, error) {
+	s, err := a.unwrap(ctx, l)
+	if err != nil {
+		return restoreevidence.Head{}, err
+	}
+	return s.owner.Head(ctx, s)
+}
+func (a *borrowedV1Authority) Append(ctx context.Context, l evidenceflow.Lease, h restoreevidence.Head, e restoreevidence.Entry) error {
+	s, err := a.unwrap(ctx, l)
+	if err != nil {
+		return err
+	}
+	return s.owner.Append(ctx, s, h, e)
+}
+func (a *borrowedV1Authority) ConfirmConsentDrain(ctx context.Context, l evidenceflow.Lease, e restoreevidence.Entry) (bool, error) {
+	s, err := a.unwrap(ctx, l)
+	if err != nil {
+		return false, err
+	}
+	return s.owner.ConfirmConsentDrain(ctx, s, e)
 }
 func (s *WithdrawalSession) Valid(ctx context.Context) error {
 	if s == nil || s.lease == nil {

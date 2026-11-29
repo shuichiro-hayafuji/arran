@@ -88,7 +88,13 @@ func (d *bridgeDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWr
 				validRequest := condition == "#init = :one AND #withdrawal = :zero AND #pending >= :zero AND attribute_type(#consent, :stringType) AND #pending = :zero" && row != nil && row["withdrawal"].(*types.AttributeValueMemberN).Value == "0"
 				validCompletion := condition == "#init = :one AND #withdrawal = :one AND #pending = :zero AND attribute_type(#consent, :stringType)" && row != nil && row["withdrawal"].(*types.AttributeValueMemberN).Value == "1"
 				validRevoke := condition == "#init = :one AND (#withdrawal = :zero OR #withdrawal = :one) AND #pending >= :zero AND attribute_type(#consent, :stringType)" && row != nil && (row["withdrawal"].(*types.AttributeValueMemberN).Value == "0" || row["withdrawal"].(*types.AttributeValueMemberN).Value == "1")
-				if (!validRequest && !validCompletion && !validRevoke) || (*it.Update.UpdateExpression != "SET #consent = :policy" && *it.Update.UpdateExpression != "SET #consent = :empty" && *it.Update.UpdateExpression != "SET #withdrawal = :one") || row["initialized"].(*types.AttributeValueMemberN).Value != "1" || (!validRevoke && row["pending"].(*types.AttributeValueMemberN).Value != "0") {
+				pending := -1
+				if row != nil {
+					pending, _ = strconv.Atoi(row["pending"].(*types.AttributeValueMemberN).Value)
+				}
+				validStart := condition == "#init = :one AND #withdrawal = :zero AND #pending >= :zero AND attribute_type(#consent, :stringType) AND #consent = :policy" && row != nil && row["withdrawal"].(*types.AttributeValueMemberN).Value == "0" && pending >= 0 && sattr(row["consent_version"]) == sattr(v[":policy"])
+				validFinish := condition == "#init = :one AND #withdrawal = :zero AND #pending >= :zero AND attribute_type(#consent, :stringType) AND #pending >= :one" && row != nil && row["withdrawal"].(*types.AttributeValueMemberN).Value == "0" && pending >= 1
+				if (!validRequest && !validCompletion && !validRevoke && !validStart && !validFinish) || (*it.Update.UpdateExpression != "SET #consent = :policy" && *it.Update.UpdateExpression != "SET #consent = :empty" && *it.Update.UpdateExpression != "SET #withdrawal = :one" && *it.Update.UpdateExpression != "SET #pending = #pending + :one" && *it.Update.UpdateExpression != "SET #pending = #pending - :one") || row["initialized"].(*types.AttributeValueMemberN).Value != "1" || (!validRevoke && !validStart && !validFinish && pending != 0) {
 					return nil, errors.New("owner state unavailable")
 				}
 				if _, ok := row["consent_version"].(*types.AttributeValueMemberS); !ok {
@@ -154,6 +160,10 @@ func (d *bridgeDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWr
 				if it.ConditionCheck.ExpressionAttributeNames["#kind"] != "kind" || it.ConditionCheck.ExpressionAttributeNames["#generation"] != "generation" || sattr(row["owner_id"]) != sattr(v[":owner"]) || sattr(row["kind"]) != sattr(v[":kind"]) || row["generation"].(*types.AttributeValueMemberN).Value != v[":generation"].(*types.AttributeValueMemberN).Value || sattr(row["digest"]) != sattr(v[":digest"]) || row["format_version"].(*types.AttributeValueMemberN).Value != v[":version"].(*types.AttributeValueMemberN).Value {
 					return nil, errors.New("parent fence mismatch")
 				}
+			case "owner_id = :owner AND #kind = :started AND policy_version = :policy AND #generation = :generation AND digest = :digest":
+				if row == nil || sattr(row["owner_id"]) != sattr(v[":owner"]) || sattr(row["kind"]) != sattr(v[":started"]) || sattr(row["policy_version"]) != sattr(v[":policy"]) || row["generation"].(*types.AttributeValueMemberN).Value != v[":generation"].(*types.AttributeValueMemberN).Value || sattr(row["digest"]) != sattr(v[":digest"]) {
+					return nil, errors.New("send parent mismatch")
+				}
 			default:
 				if !strings.HasPrefix(*it.ConditionCheck.ConditionExpression, "#n0 = :v0") || row == nil {
 					return nil, errors.New("unknown condition")
@@ -192,6 +202,14 @@ func (d *bridgeDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWr
 					d.rows[k]["withdrawal"] = v[":one"]
 				} else if *it.Update.UpdateExpression == "SET #consent = :empty" {
 					d.rows[k]["consent_version"] = v[":empty"]
+				} else if *it.Update.UpdateExpression == "SET #pending = #pending + :one" || *it.Update.UpdateExpression == "SET #pending = #pending - :one" {
+					pending, _ := strconv.Atoi(d.rows[k]["pending"].(*types.AttributeValueMemberN).Value)
+					if *it.Update.UpdateExpression == "SET #pending = #pending + :one" {
+						pending++
+					} else {
+						pending--
+					}
+					d.rows[k]["pending"] = &types.AttributeValueMemberN{Value: strconv.Itoa(pending)}
 				} else {
 					d.rows[k]["consent_version"] = v[":policy"]
 				}

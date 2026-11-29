@@ -6,6 +6,7 @@ import (
 
 	"github.com/shuichirohayafuji/spendable-today/server/internal/evidenceflow"
 	"github.com/shuichirohayafuji/spendable-today/server/internal/identity"
+	"github.com/shuichirohayafuji/spendable-today/server/internal/restoreevidence"
 )
 
 // evidenceWriterSession is intentionally internal and unconnected. In
@@ -15,14 +16,33 @@ type evidenceWriterSession interface {
 	evidenceflow.WithdrawalAuthority
 	evidenceflow.AdmissionAuthority
 	evidenceflow.CompletionAuthority
+	V1Authority() evidenceflow.Authority
 }
 
 type evidenceWriterCandidate struct {
 	repo     *Repository
-	v1       evidenceflow.Authority
 	acquire  func(context.Context, string) (evidenceWriterSession, error)
 	mu       sync.Mutex
 	sessions map[string]evidenceWriterSession
+}
+
+// pendingV1Guard is a local fail-closed check, not a cross-system fence. A DB
+// disconnect after the read can still race an in-flight external transaction.
+type pendingV1Guard struct {
+	evidenceflow.Authority
+	repo *Repository
+	user int64
+}
+
+func (g pendingV1Guard) Append(ctx context.Context, lease evidenceflow.Lease, head restoreevidence.Head, event restoreevidence.Entry) error {
+	if event.Kind == "consent_granted" || event.Kind == "send_started" {
+		var blocked bool
+		err := g.repo.db.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM consent_withdrawal_candidates WHERE user_id=$1 AND owner_id=$2)`, g.user, event.OwnerID).Scan(&blocked)
+		if err != nil || blocked {
+			return errEvidenceIntentUnknown
+		}
+	}
+	return g.Authority.Append(ctx, lease, head, event)
 }
 
 // session runs only under mu. An ambiguous acquire permanently holds this
@@ -64,27 +84,26 @@ func (w *evidenceWriterCandidate) reconcile(ctx context.Context, kind, operation
 	}
 	switch kind {
 	case "consent_granted", "send_started", "send_completed", "consent_withdrawn":
-		if w.v1 == nil {
+		if w.acquire == nil {
 			return errEvidenceIntentUnknown
 		}
 		in, err := (evidenceJournal{repo: w.repo}).Load(ctx, owner, operation)
 		if err != nil || in.Expected.Kind != kind {
 			return errEvidenceIntentUnknown
 		}
-		// A retained or ambiguous v2-v4 lease prevents the independent v1
-		// authority from acquiring this same ledger, not other ledgers.
-		if _, retained := w.sessions[in.Expected.LedgerID]; retained {
+		var version string
+		if kind == "consent_withdrawn" && w.repo.db.DB.QueryRowContext(ctx, `SELECT requested_policy_version FROM consent_withdrawal_candidates WHERE user_id=$1 AND operation_id=$2 AND owner_id=$3 AND ledger_id=$4`, user, operation, owner, in.Expected.LedgerID).Scan(&version) != nil {
+			return errEvidenceIntentUnknown
+		}
+		s, err := w.session(ctx, in.Expected.LedgerID)
+		if err != nil || s == nil {
 			return errEvidenceIntentUnknown
 		}
 		if kind == "consent_withdrawn" {
-			var version string
-			if w.repo.db.DB.QueryRowContext(ctx, `SELECT requested_policy_version FROM consent_withdrawal_candidates WHERE user_id=$1 AND operation_id=$2 AND owner_id=$3 AND ledger_id=$4`, user, operation, owner, in.Expected.LedgerID).Scan(&version) != nil {
-				return errEvidenceIntentUnknown
-			}
-			_, err = w.repo.reconcileConsentWithdrawalCandidate(ctx, user, in.Expected.LedgerID, operation, version, w.v1)
+			_, err = w.repo.reconcileConsentWithdrawalCandidate(ctx, user, in.Expected.LedgerID, operation, version, s.V1Authority())
 			return err
 		}
-		return evidenceflow.Resume(ctx, evidenceJournal{repo: w.repo}, w.v1, owner, operation)
+		return evidenceflow.Resume(ctx, evidenceJournal{repo: w.repo}, pendingV1Guard{Authority: s.V1Authority(), repo: w.repo, user: user}, owner, operation)
 	case "withdrawal_requested":
 		if w.acquire == nil {
 			return errEvidenceIntentUnknown

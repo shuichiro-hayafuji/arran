@@ -134,6 +134,38 @@ func TestOwnerFenceConstructsAllStateTransitions(t *testing.T) {
 	}
 }
 
+func TestRevocationFenceIsInSameTransaction(t *testing.T) {
+	id, owner := "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
+	for _, kind := range []string{"consent_withdrawn", "consent_granted", "send_started"} {
+		t.Run(kind, func(t *testing.T) {
+			found := 0
+			c := fakeDynamo{write: func(in *dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
+				for _, item := range in.TransactItems {
+					if item.Put != nil && item.Put.Item["pk"].(*types.AttributeValueMemberS).Value == "REVOKED#"+id+"#"+owner {
+						if kind != "consent_withdrawn" || item.Put.ConditionExpression == nil || *item.Put.ConditionExpression != "attribute_not_exists(pk)" {
+							t.Fatal("invalid revoke marker")
+						}
+						found++
+					}
+					if item.ConditionCheck != nil && item.ConditionCheck.Key["pk"].(*types.AttributeValueMemberS).Value == "REVOKED#"+id+"#"+owner {
+						if kind == "consent_withdrawn" || item.ConditionCheck.ConditionExpression == nil || *item.ConditionCheck.ConditionExpression != "attribute_not_exists(pk)" {
+							t.Fatal("invalid revoke condition")
+						}
+						found++
+					}
+				}
+				return &dynamodb.TransactWriteItemsOutput{}, nil
+			}}
+			s := DynamoStore{Client: c, Table: "fixture", LedgerID: id}
+			e := Entry{LedgerID: id, OwnerID: owner, OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: kind, PolicyVersion: "v1", Generation: 1}
+			e.Digest = Digest(e)
+			if err := s.AppendOwnerFenced(context.Background(), Head{LedgerID: id}, e); err != nil || found != 1 {
+				t.Fatalf("marker=%d err=%v", found, err)
+			}
+		})
+	}
+}
+
 func TestOwnerFenceCompletionRequiresMatchingStart(t *testing.T) {
 	id, owner := "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
 	start := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -219,6 +251,12 @@ func TestOwnerFenceConsentAndCompletionSequence(t *testing.T) {
 			case item.ConditionCheck != nil:
 				c := item.ConditionCheck
 				old := records[str(c.Key, "pk")]
+				if *c.ConditionExpression == "attribute_not_exists(pk)" {
+					if old != nil {
+						return nil, errors.New("revocation exists")
+					}
+					continue
+				}
 				if old == nil {
 					return nil, errors.New("start missing")
 				}
@@ -318,8 +356,8 @@ func TestOwnerFenceConsentAndCompletionSequence(t *testing.T) {
 	if pending != 0 {
 		t.Fatal("duplicate completion decremented pending")
 	}
-	if err := appendEvent(event("consent_granted", "cccccccccccccccccccccccccccccccc", "")); err != nil {
-		t.Fatal(err)
+	if err := appendEvent(event("consent_granted", "cccccccccccccccccccccccccccccccc", "")); !errors.Is(err, ErrUnknown) {
+		t.Fatal("regrant after withdrawal accepted", err)
 	}
 	consentType = false
 	if err := appendEvent(event("consent_granted", "11111111111111111111111111111111", "")); !errors.Is(err, ErrUnknown) {
