@@ -147,6 +147,7 @@ func (s DynamoStore) ownerUpdate(owner, kind, policy string) (*types.Update, err
 		values[":policy"] = stringValue(policy)
 		update = "SET #consent = :policy"
 	case "consent_withdrawn":
+		condition = "#init = :one AND (#withdrawal = :zero OR #withdrawal = :one) AND #pending >= :zero AND attribute_type(#consent, :stringType)"
 		values[":empty"] = stringValue("")
 		update = "SET #consent = :empty"
 	case "withdrawal_requested":

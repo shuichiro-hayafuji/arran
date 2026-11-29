@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/shuichirohayafuji/spendable-today/server/internal/identity"
+	"github.com/shuichirohayafuji/spendable-today/server/internal/restoreevidence"
 )
 
 var _ identity.AIConsentStore = (*Repository)(nil)
@@ -226,8 +227,15 @@ func (r *Repository) finishConsentWithdrawal(ctx context.Context, userID int64) 
 	if err = tx.QueryRowContext(ctx, `SELECT withdrawal_pending FROM ai_user_consents WHERE user_id=$1`, userID).Scan(&pending); err != nil {
 		return false, err
 	}
+	verified, err := validateConsentCandidates(ctx, tx, userID, "", false)
+	if err != nil {
+		return false, err
+	}
+	if !verified {
+		return false, nil
+	}
 	if !pending {
-		return true, nil
+		return true, tx.Commit()
 	}
 	var count int
 	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM ai_consent_inflight WHERE user_id=$1`, userID).Scan(&count); err != nil {
@@ -236,9 +244,29 @@ func (r *Repository) finishConsentWithdrawal(ctx context.Context, userID int64) 
 	if count != 0 {
 		return false, nil
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE ai_user_consents SET withdrawal_pending=FALSE,updated_at=CURRENT_TIMESTAMP WHERE user_id=$1`, userID)
+	// A local witness is validated structurally; external authority remains unproven.
+	verified, err = validateConsentCandidates(ctx, tx, userID, "", false)
 	if err != nil {
 		return false, err
+	}
+	if !verified {
+		return false, nil
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE ai_user_consents SET withdrawal_pending=FALSE,updated_at=CURRENT_TIMESTAMP WHERE user_id=$1`, userID)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n != 1 {
+		return false, errEvidenceIntentUnknown
+	}
+	var saved bool
+	if tx.QueryRowContext(ctx, `SELECT granted_version IS NULL AND NOT withdrawal_pending FROM ai_user_consents WHERE user_id=$1`, userID).Scan(&saved) != nil || !saved {
+		return false, errEvidenceIntentUnknown
+	}
+	verified, err = validateConsentCandidates(ctx, tx, userID, "", false)
+	if err != nil || !verified {
+		return false, errEvidenceIntentUnknown
 	}
 	return true, tx.Commit()
 }
@@ -266,4 +294,61 @@ func (r *Repository) WithdrawConsent(ctx context.Context, userID int64) error {
 		case <-timer.C:
 		}
 	}
+}
+
+// validateConsentCandidates verifies the whole immutable local intent and its
+// witness. A successful result is not proof of an external writer or table.
+func validateConsentCandidates(ctx context.Context, tx *sql.Tx, user int64, operation string, acceptPrepared bool) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT c.owner_id,c.ledger_id,c.operation_id,c.policy_version,i.owner_id,i.ledger_id,i.kind,i.policy_version,i.format_version,i.related_operation_id,i.state,i.attempt_generation,i.attempt_previous,i.attempt_digest,i.event_generation,i.event_digest,n.operation_id,n.owner_user_id,n.source,n.request_operation_id FROM consent_withdrawal_candidates c LEFT JOIN evidence_intents i ON i.user_id=c.user_id AND i.operation_id=c.operation_id LEFT JOIN evidence_operation_namespace n ON n.operation_id=c.operation_id WHERE c.user_id=$1 AND ($2='' OR c.operation_id=$2)`, user, operation)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		count++
+		var owner, ledger, op, policy string
+		var io, il, kind, ip, state, prev, digest, eventDigest, nsOp, source, req sql.NullString
+		var format, gen, eventGen, nsOwner sql.NullInt64
+		var related sql.NullString
+		if rows.Scan(&owner, &ledger, &op, &policy, &io, &il, &kind, &ip, &format, &related, &state, &gen, &prev, &digest, &eventGen, &eventDigest, &nsOp, &nsOwner, &source, &req) != nil {
+			return false, errEvidenceIntentUnknown
+		}
+		if !io.Valid || io.String != owner || !il.Valid || il.String != ledger || !kind.Valid || kind.String != "consent_withdrawn" || !ip.Valid || ip.String != policy || !format.Valid || format.Int64 != 1 || related.Valid || !nsOp.Valid || nsOp.String != op || !nsOwner.Valid || nsOwner.Int64 != user || !source.Valid || source.String != "intent" || !req.Valid || req.String != "" {
+			return false, errEvidenceIntentUnknown
+		}
+		if !state.Valid {
+			return false, errEvidenceIntentUnknown
+		}
+		if state.String == "prepared" {
+			if eventGen.Valid || eventDigest.Valid {
+				return false, errEvidenceIntentUnknown
+			}
+			if !gen.Valid && !prev.Valid && !digest.Valid {
+				if !acceptPrepared {
+					return false, nil
+				}
+				continue
+			}
+		} else if state.String != "witnessed" || !eventGen.Valid || !eventDigest.Valid || !gen.Valid || eventGen.Int64 != gen.Int64 || !digest.Valid || eventDigest.String != digest.String {
+			return false, errEvidenceIntentUnknown
+		}
+		if !gen.Valid || gen.Int64 <= 0 || !prev.Valid || !digest.Valid {
+			return false, errEvidenceIntentUnknown
+		}
+		e := restoreevidence.Entry{LedgerID: ledger, OwnerID: owner, OperationID: op, Kind: "consent_withdrawn", PolicyVersion: policy, Generation: uint64(gen.Int64), Previous: prev.String, Digest: digest.String}
+		if !lowerHexDigest.MatchString(e.Digest) || (e.Generation == 1 && e.Previous != "") || (e.Generation > 1 && !lowerHexDigest.MatchString(e.Previous)) || restoreevidence.Digest(e) != e.Digest {
+			return false, errEvidenceIntentUnknown
+		}
+		if state.String == "prepared" && !acceptPrepared {
+			return false, nil
+		}
+	}
+	if operation != "" && count != 1 {
+		return false, errEvidenceIntentUnknown
+	}
+	if rows.Err() != nil {
+		return false, rows.Err()
+	}
+	return true, nil
 }

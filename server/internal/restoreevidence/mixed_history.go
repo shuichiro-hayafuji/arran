@@ -102,7 +102,7 @@ func InspectMixedHistory(head Head, records []MixedRecord, candidateOwners []str
 			e := *record.V1
 			switch e.Kind {
 			case "consent_granted", "consent_withdrawn":
-				if e.PolicyVersion == "" || e.RelatedOperationID != "" || ownerRequests[owner] {
+				if e.PolicyVersion == "" || e.RelatedOperationID != "" || (e.Kind == "consent_granted" && ownerRequests[owner]) {
 					return UntrustedMixedInspection{}, errors.New("unsupported consent event or ordering")
 				}
 				version, known := consentVersion[owner]

@@ -239,7 +239,7 @@ func TestOwnerFenceConsentAndCompletionSequence(t *testing.T) {
 			}
 		}
 		base := "#init = :one AND #withdrawal = :zero AND #pending >= :zero AND attribute_type(#consent, :stringType)"
-		if withdrawn != 0 {
+		if withdrawn != 0 && *state.UpdateExpression != "SET #consent = :empty" {
 			return nil, errors.New("withdrawn")
 		}
 		switch *state.UpdateExpression {
@@ -260,7 +260,7 @@ func TestOwnerFenceConsentAndCompletionSequence(t *testing.T) {
 			}
 			pending--
 		case "SET #consent = :empty":
-			if *state.ConditionExpression != base {
+			if *state.ConditionExpression != "#init = :one AND (#withdrawal = :zero OR #withdrawal = :one) AND #pending >= :zero AND attribute_type(#consent, :stringType)" {
 				t.Fatal("bad revoke condition")
 			}
 			empty, ok := state.ExpressionAttributeValues[":empty"].(*types.AttributeValueMemberS)
@@ -332,5 +332,41 @@ func TestOwnerFenceConsentAndCompletionSequence(t *testing.T) {
 	req.Digest = WithdrawalV2Digest(req)
 	if err := s.AppendWithdrawalV2OwnerFenced(context.Background(), head, req); !errors.Is(err, ErrUnknown) {
 		t.Fatal("bad consent type accepted for withdrawal")
+	}
+}
+
+func TestConsentWithdrawalAfterAccountPreparation(t *testing.T) {
+	ledger, owner := "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
+	prep := WithdrawalV2{Version: 2, LedgerID: ledger, OwnerID: owner, OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Generation: 1, Kind: "withdrawal_requested", RequestedAt: "2026-11-29T01:00:00Z"}
+	prep.Digest = WithdrawalV2Digest(prep)
+	e := Entry{LedgerID: ledger, OwnerID: owner, OperationID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Generation: 2, Kind: "consent_withdrawn", PolicyVersion: "v1", Previous: prep.Digest}
+	e.Digest = Digest(e)
+	head := Head{LedgerID: ledger, Generation: 1, Digest: prep.Digest}
+	calls := 0
+	client := fakeDynamo{write: func(in *dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
+		calls++
+		u := in.TransactItems[len(in.TransactItems)-1].Update
+		if u == nil || u.ConditionExpression == nil || *u.ConditionExpression != "#init = :one AND (#withdrawal = :zero OR #withdrawal = :one) AND #pending >= :zero AND attribute_type(#consent, :stringType)" || *u.UpdateExpression != "SET #consent = :empty" {
+			t.Fatal("wrong consent withdrawal guard")
+		}
+		if u.ExpressionAttributeValues[":one"].(*types.AttributeValueMemberN).Value != "1" || u.ExpressionAttributeValues[":zero"].(*types.AttributeValueMemberN).Value != "0" {
+			t.Fatal("incorrect guard values")
+		}
+		return &dynamodb.TransactWriteItemsOutput{}, nil
+	}}
+	s := DynamoStore{Client: client, Table: "fixture", LedgerID: ledger}
+	if err := s.AppendOwnerFenced(context.Background(), head, e); err != nil || calls != 1 {
+		t.Fatal("revocation rejected after preparation", err)
+	}
+	records := []MixedRecord{{Version: 2, V2: &prep}, {Version: 1, V1: &e}}
+	if _, err := InspectMixedHistory(Head{LedgerID: ledger, Generation: 2, Digest: e.Digest}, records, []string{owner}); err != nil {
+		t.Fatal("mixed history rejected revocation", err)
+	}
+	grant := e
+	grant.Kind = "consent_granted"
+	grant.Digest = Digest(grant)
+	records[1].V1 = &grant
+	if _, err := InspectMixedHistory(Head{LedgerID: ledger, Generation: 2, Digest: grant.Digest}, records, []string{owner}); err == nil {
+		t.Fatal("grant allowed after account preparation")
 	}
 }

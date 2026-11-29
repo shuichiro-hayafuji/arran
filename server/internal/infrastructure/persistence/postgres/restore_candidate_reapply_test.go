@@ -34,6 +34,13 @@ func TestRestoreCandidateReapply(t *testing.T) {
 	if err := r.db.QueryRow(`SELECT evidence_owner_id FROM users WHERE id=702`).Scan(&other); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := r.db.Exec(`UPDATE ai_consent_policy SET version='v1',description='policy' WHERE singleton=TRUE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.db.Exec(`INSERT INTO ai_consent_policy_versions(version,description) VALUES('v2','other policy')`); err != nil {
+		t.Fatal(err)
+	}
+
 	ledger, request, confirmation := "0123456789abcdef0123456789abcdef", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	c1 := restoreevidence.Entry{LedgerID: ledger, OwnerID: owner, OperationID: "11111111111111111111111111111111", Generation: 1, Kind: "consent_withdrawn", PolicyVersion: "v1"}
 	c1.Digest = restoreevidence.Digest(c1)
@@ -44,6 +51,14 @@ func TestRestoreCandidateReapply(t *testing.T) {
 		event restoreevidence.Entry
 	}{{701, c1}, {702, c2}} {
 		if _, err := r.db.Exec(`INSERT INTO evidence_intents(user_id,operation_id,owner_id,ledger_id,kind,policy_version,state,attempt_generation,attempt_previous,attempt_digest,event_generation,event_digest) VALUES($1,$2,$3,$4,$5,$6,'witnessed',$7,$8,$9,$7,$9)`, e.user, e.event.OperationID, e.event.OwnerID, e.event.LedgerID, e.event.Kind, e.event.PolicyVersion, int64(e.event.Generation), e.event.Previous, e.event.Digest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, x := range []struct {
+		user int64
+		e    restoreevidence.Entry
+	}{{701, c1}, {702, c2}} {
+		if _, err := r.db.Exec(`INSERT INTO consent_withdrawal_candidates(user_id,operation_id,owner_id,ledger_id,policy_version,requested_policy_version) VALUES($1,$2,$3,$4,$5,$5)`, x.user, x.e.OperationID, x.e.OwnerID, x.e.LedgerID, x.e.PolicyVersion); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -158,6 +173,24 @@ func TestRestoreCandidateReapply(t *testing.T) {
 		t.Fatal("concurrently committed unknown user omitted")
 	}
 	exec(`DELETE FROM users WHERE id=703`)
+	// All versions are known: exercise only the SQL byte-budget boundary.
+	budgetTx, err := r.db.BeginTx(base, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var candidateBytes int64
+	if err = budgetTx.QueryRow(`SELECT sum(octet_length(operation_id)::bigint+octet_length(owner_id)::bigint+octet_length(ledger_id)::bigint+octet_length(policy_version)::bigint+octet_length(requested_policy_version)::bigint) FROM consent_withdrawal_candidates`).Scan(&candidateBytes); err != nil || candidateBytes <= 0 {
+		t.Fatal("candidate budget fixture", err)
+	}
+	if err = checkConsentCandidateBudget(base, budgetTx, 2, candidateBytes); err != nil {
+		t.Fatal("exact budget rejected", err)
+	}
+	if err = checkConsentCandidateBudget(base, budgetTx, 2, candidateBytes-1); err == nil {
+		t.Fatal("known candidates exceeding budget accepted")
+	}
+	if err = budgetTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
 	// Input bounds are checked before trying to lock the candidate DB.
 	locker, err := r.db.BeginTx(base, nil)
 	if err != nil {
@@ -184,6 +217,68 @@ func TestRestoreCandidateReapply(t *testing.T) {
 	}
 	cancel()
 	locker.Rollback()
+	// Candidate rows must all be present, witnessed and match the external event.
+	exec(`ALTER TABLE consent_withdrawal_candidates DISABLE TRIGGER consent_withdrawal_candidates_immutable`)
+	exec(`DELETE FROM consent_withdrawal_candidates WHERE operation_id=$1`, c2.OperationID)
+	if r.reapplyRestoreCandidate(base, input) == nil {
+		t.Fatal("missing consent candidate accepted")
+	}
+	exec(`INSERT INTO consent_withdrawal_candidates(user_id,operation_id,owner_id,ledger_id,policy_version,requested_policy_version) VALUES(702,$1,$2,$3,'v1','v1')`, c2.OperationID, other, ledger)
+	exec(`UPDATE consent_withdrawal_candidates SET ledger_id=repeat('f',32) WHERE operation_id=$1`, c2.OperationID)
+	if r.reapplyRestoreCandidate(base, input) == nil {
+		t.Fatal("inconsistent consent candidate accepted")
+	}
+	exec(`UPDATE consent_withdrawal_candidates SET ledger_id=$1 WHERE operation_id=$2`, ledger, c2.OperationID)
+	exec(`ALTER TABLE consent_withdrawal_candidates ENABLE TRIGGER consent_withdrawal_candidates_immutable`)
+	exec(`UPDATE evidence_intents SET state='prepared',event_generation=NULL,event_digest=NULL WHERE operation_id=$1`, c2.OperationID)
+	if r.reapplyRestoreCandidate(base, input) == nil {
+		t.Fatal("unwitnessed consent candidate accepted")
+	}
+	exec(`UPDATE evidence_intents SET state='witnessed',event_generation=attempt_generation,event_digest=attempt_digest WHERE operation_id=$1`, c2.OperationID)
+	// A candidate update committed during lock wait must be visible to validation.
+	exec(`ALTER TABLE consent_withdrawal_candidates DISABLE TRIGGER consent_withdrawal_candidates_immutable`)
+	pendingCandidate, err := r.db.BeginTx(base, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pendingCandidate.Exec(`UPDATE consent_withdrawal_candidates SET requested_policy_version='unknown' WHERE operation_id=$1`, c2.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	blockedCandidate := make(chan error, 1)
+	go func() { blockedCandidate <- r.reapplyRestoreCandidate(base, input) }()
+	deadline = time.Now().Add(4 * time.Second)
+	waiting = false
+	for time.Now().Before(deadline) {
+		var n int
+		if err = r.db.QueryRow(`SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'LOCK TABLE consent_withdrawal_candidates IN SHARE ROW EXCLUSIVE MODE%'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 {
+			waiting = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !waiting {
+		pendingCandidate.Rollback()
+		t.Fatal("candidate table was not locked")
+	}
+	if err = pendingCandidate.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-blockedCandidate; err == nil {
+		t.Fatal("concurrent consent candidate change omitted")
+	}
+	exec(`UPDATE consent_withdrawal_candidates SET requested_policy_version='v1' WHERE operation_id=$1`, c2.OperationID)
+	exec(`ALTER TABLE consent_withdrawal_candidates ENABLE TRIGGER consent_withdrawal_candidates_immutable`)
+	// SQL preflight must reject a huge requested version before fetching it.
+	exec(`ALTER TABLE consent_withdrawal_candidates DISABLE TRIGGER consent_withdrawal_candidates_immutable`)
+	exec(`UPDATE consent_withdrawal_candidates SET requested_policy_version=repeat('x',16777217) WHERE operation_id=$1`, c2.OperationID)
+	if r.reapplyRestoreCandidate(base, input) == nil {
+		t.Fatal("oversized DB candidate accepted")
+	}
+	exec(`UPDATE consent_withdrawal_candidates SET requested_policy_version='v1' WHERE operation_id=$1`, c2.OperationID)
+	exec(`ALTER TABLE consent_withdrawal_candidates ENABLE TRIGGER consent_withdrawal_candidates_immutable`)
 	// The owner scan is bounded even when the candidate contains too many users.
 	exec(`INSERT INTO users(id,username,password_hash,is_active) SELECT 100000+i,'bulk-'||i,'fixture',FALSE FROM generate_series(1,9999) i`)
 	if r.reapplyRestoreCandidate(base, input) == nil {
@@ -277,6 +372,20 @@ func TestRestoreCandidateReapply(t *testing.T) {
 	}
 	exec(`DROP TRIGGER tamper_restore ON restore_candidate_runs`)
 	exec(`DROP FUNCTION tamper_restore()`)
+	// A different but known requested version changes the plan identity.
+	exec(`ALTER TABLE consent_withdrawal_candidates DISABLE TRIGGER consent_withdrawal_candidates_immutable`)
+	exec(`CREATE FUNCTION tamper_candidate_version() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE consent_withdrawal_candidates SET requested_policy_version='v2' WHERE user_id=702; RETURN NEW; END $$`)
+	exec(`CREATE TRIGGER tamper_candidate_version AFTER INSERT ON restore_candidate_runs FOR EACH ROW EXECUTE FUNCTION tamper_candidate_version()`)
+	if r.reapplyRestoreCandidate(base, input) == nil {
+		t.Fatal("known candidate version changed by trigger")
+	}
+	var requested string
+	if err = r.db.QueryRow(`SELECT requested_policy_version FROM consent_withdrawal_candidates WHERE user_id=702`).Scan(&requested); err != nil || requested != "v1" {
+		t.Fatal("candidate version rollback failed", err)
+	}
+	exec(`DROP TRIGGER tamper_candidate_version ON restore_candidate_runs`)
+	exec(`DROP FUNCTION tamper_candidate_version()`)
+	exec(`ALTER TABLE consent_withdrawal_candidates ENABLE TRIGGER consent_withdrawal_candidates_immutable`)
 	exec(`CREATE FUNCTION tamper_other_withdrawal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO withdrawal_requests(user_id) VALUES(702); RETURN NEW; END $$`)
 	exec(`CREATE TRIGGER tamper_other_withdrawal AFTER INSERT ON restore_candidate_runs FOR EACH ROW EXECUTE FUNCTION tamper_other_withdrawal()`)
 	if r.reapplyRestoreCandidate(base, input) == nil {
@@ -314,6 +423,15 @@ func TestRestoreCandidateReapply(t *testing.T) {
 	if err = r.reapplyRestoreCandidate(base, input); err != nil {
 		t.Fatal("lost response exact retry", err)
 	}
+	exec(`ALTER TABLE consent_withdrawal_candidates DISABLE TRIGGER consent_withdrawal_candidates_immutable`)
+	exec(`UPDATE consent_withdrawal_candidates SET requested_policy_version='v2' WHERE user_id=702`)
+	exec(`ALTER TABLE consent_withdrawal_candidates ENABLE TRIGGER consent_withdrawal_candidates_immutable`)
+	if r.reapplyRestoreCandidate(base, input) == nil {
+		t.Fatal("known version change across retry accepted")
+	}
+	exec(`ALTER TABLE consent_withdrawal_candidates DISABLE TRIGGER consent_withdrawal_candidates_immutable`)
+	exec(`UPDATE consent_withdrawal_candidates SET requested_policy_version='v1' WHERE user_id=702`)
+	exec(`ALTER TABLE consent_withdrawal_candidates ENABLE TRIGGER consent_withdrawal_candidates_immutable`)
 	bad = input
 	bad.RunID = "66666666666666666666666666666666"
 	bad.CandidateID = "55555555555555555555555555555555"

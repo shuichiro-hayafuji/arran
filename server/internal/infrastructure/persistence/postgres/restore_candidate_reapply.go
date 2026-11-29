@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 
 	"github.com/shuichirohayafuji/spendable-today/server/internal/restoreevidence"
 )
@@ -24,10 +25,26 @@ type restoreCandidateOwner struct {
 	Owner, Consent, CompletionDigest string
 	Completed                        bool
 }
+type restoreConsentCandidate struct {
+	User                                        int64
+	Operation, Owner, Ledger, Policy, Requested string
+}
 type restoreCandidatePlan struct {
-	Candidate string
-	Head      restoreevidence.Head
-	Owners    []restoreCandidateOwner
+	Candidate         string
+	Head              restoreevidence.Head
+	Owners            []restoreCandidateOwner
+	ConsentCandidates []restoreConsentCandidate
+}
+
+// checkConsentCandidateBudget rejects excessive DB-owned strings in SQL before
+// fetching any candidate payload into Go. Limits apply even to known versions.
+func checkConsentCandidateBudget(ctx context.Context, tx *sql.Tx, expected int, maxBytes int64) error {
+	var count, bytes int64
+	var known bool
+	if expected < 0 || maxBytes < 0 || tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(octet_length(operation_id)::bigint+octet_length(owner_id)::bigint+octet_length(ledger_id)::bigint+octet_length(policy_version)::bigint+octet_length(requested_policy_version)::bigint),0),COALESCE(bool_and(EXISTS(SELECT 1 FROM ai_consent_policy_versions p WHERE p.version=c.policy_version) AND EXISTS(SELECT 1 FROM ai_consent_policy_versions p WHERE p.version=c.requested_policy_version)),TRUE) FROM consent_withdrawal_candidates c`).Scan(&count, &bytes, &known) != nil || count != int64(expected) || bytes > maxBytes || !known {
+		return errEvidenceIntentUnknown
+	}
+	return nil
 }
 
 // reapplyRestoreCandidate is deliberately unconnected to runtime or publication.
@@ -43,7 +60,7 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 	}
 	defer tx.Rollback()
 	// Lock against phantoms and concurrent writes, not as a claim of external isolation.
-	tables := []string{"users", "auth_sessions", "ai_user_consents", "ai_consent_inflight", "ai_usage_operations", "chat_requests", "admin_notifications", "sync_consultation_reservations", "withdrawal_requests", "evidence_intents", "evidence_operation_namespace", "withdrawal_v2_cancellations", "withdrawal_admission_candidates", "withdrawal_admission_attempts", "withdrawal_admission_confirmations", "withdrawal_materialization_candidates", "withdrawal_completion_candidates", "withdrawal_completion_attempts", "restore_candidate_runs"}
+	tables := []string{"users", "auth_sessions", "ai_user_consents", "ai_consent_policy_versions", "ai_consent_inflight", "consent_withdrawal_candidates", "ai_usage_operations", "chat_requests", "admin_notifications", "sync_consultation_reservations", "withdrawal_requests", "evidence_intents", "evidence_operation_namespace", "withdrawal_v2_cancellations", "withdrawal_admission_candidates", "withdrawal_admission_attempts", "withdrawal_admission_confirmations", "withdrawal_materialization_candidates", "withdrawal_completion_candidates", "withdrawal_completion_attempts", "restore_candidate_runs"}
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout='5s'`); err != nil {
 		return fail()
 	}
@@ -174,6 +191,64 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 			eventsByOwner[rec.V1.OwnerID] = append(eventsByOwner[rec.V1.OwnerID], *rec.V1)
 		}
 	}
+	// A new-format local consent withdrawal must match an external v1 event;
+	// an older event without its immutable candidate remains on hold.
+	externalRevokes := map[string]restoreevidence.Entry{}
+	for _, rec := range in.Records {
+		if rec.V1 != nil && rec.V1.Kind == "consent_withdrawn" {
+			externalRevokes[rec.V1.OperationID] = *rec.V1
+		}
+	}
+	checkConsentCandidates := func() ([]restoreConsentCandidate, error) {
+		if checkConsentCandidateBudget(ctx, tx, len(externalRevokes), 16*1024*1024) != nil {
+			return nil, fail()
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT user_id,operation_id,owner_id,ledger_id,policy_version,requested_policy_version FROM consent_withdrawal_candidates ORDER BY operation_id`)
+		if err != nil {
+			return nil, fail()
+		}
+		var all []restoreConsentCandidate
+		seen := map[string]bool{}
+		for rows.Next() {
+			var c restoreConsentCandidate
+			if rows.Scan(&c.User, &c.Operation, &c.Owner, &c.Ledger, &c.Policy, &c.Requested) != nil {
+				rows.Close()
+				return nil, fail()
+			}
+			e, ok := externalRevokes[c.Operation]
+			id, ownerOK := ownerIDs[c.Owner]
+			if !ok || !ownerOK || seen[c.Operation] || c.User != id || e.OwnerID != c.Owner || e.LedgerID != c.Ledger || e.PolicyVersion != c.Policy || c.Requested == "" {
+				rows.Close()
+				return nil, fail()
+			}
+			seen[c.Operation] = true
+			all = append(all, c)
+			if len(all) > len(externalRevokes) {
+				rows.Close()
+				return nil, fail()
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil || len(seen) != len(externalRevokes) {
+			return nil, fail()
+		}
+		for _, c := range all {
+			var known bool
+			if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ai_consent_policy_versions WHERE version=$1) AND EXISTS(SELECT 1 FROM ai_consent_policy_versions WHERE version=$2)`, c.Policy, c.Requested).Scan(&known) != nil || !known {
+				return nil, fail()
+			}
+			valid, err := validateConsentCandidates(ctx, tx, c.User, c.Operation, false)
+			if err != nil || !valid {
+				return nil, fail()
+			}
+		}
+		return all, nil
+	}
+	consentSnapshot, err := checkConsentCandidates()
+	if err != nil {
+		return fail()
+	}
 	checkV1 := func(user int64, owner string) error {
 		// Every existing local v1 intent must match a witnessed external event,
 		// and each external v1 event must have its exact local receipt.
@@ -221,7 +296,7 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 		}
 		return nil
 	}
-	plan := restoreCandidatePlan{Candidate: in.CandidateID, Head: in.Head}
+	plan := restoreCandidatePlan{Candidate: in.CandidateID, Head: in.Head, ConsentCandidates: consentSnapshot}
 	for _, p := range people {
 		cv, known := consent[p.owner]
 		if !known || !seen[p.owner] {
@@ -327,7 +402,8 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 	if tx.QueryRowContext(ctx, `SELECT candidate_id,ledger_id,head_generation,head_digest,plan_digest FROM restore_candidate_runs WHERE run_id=$1`, in.RunID).Scan(&candidate, &ledger, &generation, &headDigest, &planDigest) != nil || candidate != in.CandidateID || ledger != in.Head.LedgerID || generation != int64(in.Head.Generation) || headDigest != in.Head.Digest || planDigest != digest {
 		return fail()
 	}
-	if checkNamespace() != nil {
+	finalConsent, err := checkConsentCandidates()
+	if checkNamespace() != nil || err != nil || !reflect.DeepEqual(consentSnapshot, finalConsent) {
 		return fail()
 	}
 	var runCount int
