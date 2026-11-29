@@ -14,6 +14,7 @@ type MixedRecord struct {
 	Version uint32
 	V1      *Entry
 	V2      *WithdrawalV2
+	V3      *AdmissionV3
 }
 
 type UntrustedWithdrawal struct {
@@ -29,6 +30,7 @@ type UntrustedWithdrawal struct {
 type UntrustedMixedInspection struct {
 	Withdrawals   []UntrustedWithdrawal
 	ConsentEvents []Entry
+	Admissions    []AdmissionV3
 }
 
 // InspectMixedHistory performs a structural, offline inspection only. Owners
@@ -57,22 +59,29 @@ func InspectMixedHistory(head Head, records []MixedRecord, candidateOwners []str
 	operations := make(map[string]bool, len(records))
 	requests := make(map[string]int)
 	ownerRequests := make(map[string]bool)
+	admissions := make(map[string]bool)
 	previous := ""
 	for i, record := range records {
 		var ledger, owner, operation, prior, digest string
 		var generation uint64
 		switch {
-		case record.Version == 1 && record.V1 != nil && record.V2 == nil:
+		case record.Version == 1 && record.V1 != nil && record.V2 == nil && record.V3 == nil:
 			e := *record.V1
 			ledger, owner, operation, prior, digest, generation = e.LedgerID, e.OwnerID, e.OperationID, e.Previous, e.Digest, e.Generation
 			if !validDigest(digest) || Digest(e) != digest {
 				return UntrustedMixedInspection{}, fmt.Errorf("invalid v1 digest at %d", i+1)
 			}
-		case record.Version == 2 && record.V1 == nil && record.V2 != nil && record.V2.Version == 2:
+		case record.Version == 2 && record.V1 == nil && record.V2 != nil && record.V3 == nil && record.V2.Version == 2:
 			e := *record.V2
 			ledger, owner, operation, prior, digest, generation = e.LedgerID, e.OwnerID, e.OperationID, e.Previous, e.Digest, e.Generation
 			if !validDigest(digest) || WithdrawalV2Digest(e) != digest {
 				return UntrustedMixedInspection{}, fmt.Errorf("invalid v2 digest at %d", i+1)
+			}
+		case record.Version == 3 && record.V1 == nil && record.V2 == nil && record.V3 != nil:
+			e := *record.V3
+			ledger, owner, operation, prior, digest, generation = e.LedgerID, e.OwnerID, e.OperationID, e.Previous, e.Digest, e.Generation
+			if !validAdmissionV3(e) {
+				return UntrustedMixedInspection{}, fmt.Errorf("invalid v3 event at %d", i+1)
 			}
 		default:
 			return UntrustedMixedInspection{}, fmt.Errorf("invalid mixed version or payload at %d", i+1)
@@ -116,7 +125,7 @@ func InspectMixedHistory(head Head, records []MixedRecord, candidateOwners []str
 			default:
 				return UntrustedMixedInspection{}, errors.New("unknown v1 event")
 			}
-		} else {
+		} else if record.Version == 2 {
 			e := *record.V2
 			timestamp, err := time.Parse(time.RFC3339Nano, e.RequestedAt)
 			if err != nil || timestamp.IsZero() || timestamp.Location() != time.UTC || timestamp.Format(time.RFC3339Nano) != e.RequestedAt {
@@ -142,6 +151,23 @@ func InspectMixedHistory(head Head, records []MixedRecord, candidateOwners []str
 			default:
 				return UntrustedMixedInspection{}, errors.New("unknown v2 event")
 			}
+		} else {
+			e := *record.V3
+			index, ok := requests[e.PreparationOperationID]
+			if !ok || result.Withdrawals[index].OwnerID != owner || result.Withdrawals[index].Completed || admissions[e.PreparationOperationID] {
+				return UntrustedMixedInspection{}, errors.New("admission lacks an active matching preparation")
+			}
+			parent := records[e.PreparationGeneration-1]
+			if parent.Version != 2 || parent.V2 == nil || parent.V2.Kind != "withdrawal_requested" || parent.V2.OperationID != e.PreparationOperationID || parent.V2.OwnerID != owner || parent.V2.Digest != e.PreparationDigest {
+				return UntrustedMixedInspection{}, errors.New("admission parent mismatch")
+			}
+			preparedAt, _ := time.Parse(time.RFC3339Nano, parent.V2.RequestedAt)
+			logicalAt, _ := time.Parse(time.RFC3339Nano, e.LogicalAt)
+			if logicalAt.Before(preparedAt) {
+				return UntrustedMixedInspection{}, errors.New("admission precedes preparation")
+			}
+			admissions[e.PreparationOperationID] = true
+			result.Admissions = append(result.Admissions, e)
 		}
 		previous = digest
 	}

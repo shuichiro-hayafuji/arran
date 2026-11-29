@@ -77,12 +77,15 @@ func (s DynamoStore) InspectMixedRead(ctx context.Context, lease ReadLease, maxE
 
 func countMixedRecordBytes(used int, record MixedRecord) (int, error) {
 	var fields []string
-	if record.V1 != nil && record.V2 == nil {
+	if record.V1 != nil && record.V2 == nil && record.V3 == nil {
 		e := record.V1
 		fields = []string{e.LedgerID, e.OwnerID, e.OperationID, e.RelatedOperationID, e.PolicyVersion, e.Kind, e.Previous, e.Digest}
-	} else if record.V1 == nil && record.V2 != nil {
+	} else if record.V1 == nil && record.V2 != nil && record.V3 == nil {
 		e := record.V2
 		fields = []string{e.LedgerID, e.OwnerID, e.OperationID, e.RequestOperationID, e.Kind, e.RequestedAt, e.Previous, e.Digest}
+	} else if record.V1 == nil && record.V2 == nil && record.V3 != nil {
+		e := record.V3
+		fields = []string{e.LedgerID, e.OwnerID, e.OperationID, e.PreparationOperationID, e.PreparationDigest, e.LogicalAt, e.Previous, e.Digest}
 	} else {
 		return 0, ErrUnknown
 	}
@@ -169,6 +172,27 @@ func (s DynamoStore) readMixedEvent(ctx context.Context, generation uint64) (Mix
 		return MixedRecord{Version: 1, V1: &e}, nil
 	}
 	v, ok := version.(*types.AttributeValueMemberN)
+	if ok && v != nil && v.Value == "3" {
+		if len(out.Item) != 13 || kind != "admission_confirmed" {
+			return MixedRecord{}, ErrUnknown
+		}
+		parentID, ok1 := str("preparation_operation_id")
+		parentDigest, ok2 := str("preparation_digest")
+		logicalAt, ok3 := str("logical_at")
+		parentGen, ok4 := out.Item["preparation_generation"].(*types.AttributeValueMemberN)
+		if !ok1 || !ok2 || !ok3 || !ok4 || parentGen == nil {
+			return MixedRecord{}, ErrUnknown
+		}
+		pg, err := strconv.ParseUint(parentGen.Value, 10, 64)
+		if err != nil || strconv.FormatUint(pg, 10) != parentGen.Value {
+			return MixedRecord{}, ErrUnknown
+		}
+		e := AdmissionV3{Version: 3, LedgerID: ledger, Generation: n, OwnerID: owner, OperationID: operation, PreparationOperationID: parentID, PreparationGeneration: pg, PreparationDigest: parentDigest, LogicalAt: logicalAt, Previous: previous, Digest: digest}
+		if !validAdmissionV3(e) {
+			return MixedRecord{}, ErrUnknown
+		}
+		return MixedRecord{Version: 3, V3: &e}, nil
+	}
 	if !ok || v == nil || v.Value != "2" || len(out.Item) != 11 {
 		return MixedRecord{}, ErrUnknown
 	}
