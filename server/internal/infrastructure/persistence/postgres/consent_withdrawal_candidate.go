@@ -56,7 +56,7 @@ func (r *Repository) beginConsentWithdrawalCandidate(ctx context.Context, user i
 			return errEvidenceIntentUnknown
 		}
 		var other bool
-		if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM consent_withdrawal_candidates c JOIN evidence_intents i ON i.user_id=c.user_id AND i.operation_id=c.operation_id WHERE c.user_id=$1 AND i.state<>'witnessed')`, user).Scan(&other) != nil || other {
+		if tx.QueryRowContext(ctx, `SELECT consent_has_unverified_candidate($1)`, user).Scan(&other) != nil || other {
 			return errEvidenceIntentUnknown
 		}
 		result, err := tx.ExecContext(ctx, `INSERT INTO evidence_intents(user_id,operation_id,owner_id,ledger_id,kind,policy_version) VALUES($1,$2,$3,$4,'consent_withdrawn',$5) ON CONFLICT DO NOTHING`, user, operation, owner, ledger, storedVersion)

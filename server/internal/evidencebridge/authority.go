@@ -31,7 +31,18 @@ type session struct {
 func (s *session) Valid(ctx context.Context) error   { return s.lease.Valid(ctx) }
 func (s *session) Release(ctx context.Context) error { return s.lease.Release(ctx) }
 func (s *session) ConfirmOperation(ctx context.Context, e restoreevidence.Entry) (restoreevidence.Entry, error) {
-	return s.store.ConfirmOperation(ctx, e)
+	event, err := s.store.ConfirmOperation(ctx, e)
+	if err != nil || s.checkHead(ctx, event) != nil {
+		return restoreevidence.Entry{}, evidenceflow.ErrUnconfirmed
+	}
+	return event, nil
+}
+func (s *session) checkHead(ctx context.Context, e restoreevidence.Entry) error {
+	h, err := s.store.ReadWithdrawalHead(ctx)
+	if err != nil || h.LedgerID != e.LedgerID || h.Generation < e.Generation || (h.Generation == e.Generation && h.Digest != e.Digest) {
+		return evidenceflow.ErrUnconfirmed
+	}
+	return nil
 }
 func (a *Authority) Acquire(ctx context.Context, expected restoreevidence.Entry) (evidenceflow.Lease, error) {
 	if a == nil || expected.LedgerID != a.ledger {
@@ -63,6 +74,9 @@ func (a *Authority) Lookup(ctx context.Context, l evidenceflow.Lease, e restoree
 	case restoreevidence.LookupAbsent:
 		return evidenceflow.Absent, restoreevidence.Entry{}, nil
 	case restoreevidence.LookupFound:
+		if s.checkHead(ctx, event) != nil {
+			return evidenceflow.Unknown, restoreevidence.Entry{}, evidenceflow.ErrUnconfirmed
+		}
 		return evidenceflow.Found, event, nil
 	default:
 		return evidenceflow.Unknown, restoreevidence.Entry{}, errors.New("unknown authority result")
@@ -73,7 +87,7 @@ func (a *Authority) Head(ctx context.Context, l evidenceflow.Lease) (restoreevid
 	if err != nil {
 		return restoreevidence.Head{}, err
 	}
-	return s.store.ReadHead(ctx)
+	return s.store.ReadWithdrawalHead(ctx)
 }
 func (a *Authority) Append(ctx context.Context, l evidenceflow.Lease, h restoreevidence.Head, e restoreevidence.Entry) error {
 	s, err := a.session(l)
@@ -81,4 +95,30 @@ func (a *Authority) Append(ctx context.Context, l evidenceflow.Lease, h restoree
 		return err
 	}
 	return s.store.AppendOwnerFenced(ctx, h, e)
+}
+
+// ConfirmConsentDrain observes owner state while the same session lease is held.
+// Neither the session nor its state proves external authority or isolation.
+func (a *Authority) ConfirmConsentDrain(ctx context.Context, l evidenceflow.Lease, e restoreevidence.Entry) (bool, error) {
+	s, err := a.session(l)
+	if err != nil || e.Kind != "consent_withdrawn" || s.Valid(ctx) != nil {
+		return false, evidenceflow.ErrUnconfirmed
+	}
+	before, err := s.store.ReadWithdrawalHead(ctx)
+	if err != nil || before.LedgerID != e.LedgerID || before.Generation < e.Generation || (before.Generation == e.Generation && before.Digest != e.Digest) {
+		return false, evidenceflow.ErrUnconfirmed
+	}
+	confirmed, err := s.store.ConfirmOperation(ctx, e)
+	if err != nil || confirmed != e {
+		return false, evidenceflow.ErrUnconfirmed
+	}
+	done, err := s.store.ReadConsentDrain(ctx, e.OwnerID)
+	if err != nil || s.Valid(ctx) != nil {
+		return false, evidenceflow.ErrUnconfirmed
+	}
+	after, err := s.store.ReadWithdrawalHead(ctx)
+	if err != nil || after != before || s.Valid(ctx) != nil {
+		return false, evidenceflow.ErrUnconfirmed
+	}
+	return done, nil
 }

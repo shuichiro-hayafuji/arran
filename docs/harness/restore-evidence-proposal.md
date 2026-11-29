@@ -64,6 +64,8 @@ v1 と v2 の未接続 owner-fenced writer 候補は、本人別 STATE 行をイ
 
 さらに隔離検証用の未接続 materialization 候補は、外部 v3 の再読後に本人ロック下で DB 確認候補と固定試行を再照合し、申込行と不変 receipt を同一 transaction で作成する。申込時刻は v3 の論理時刻、処理可能時刻は DB materialization 時刻の次の日本時間 0 時とする。専用 batch 候補は選出時と本人ロック後に receipt と期限を検査し、旧行や不一致を処理しない。外部の確認と DB commit は原子的でなく、lease の真正性・全 writer の排他・完了および同意の外部証跡・復元時の処理可能時刻は未解決である。この候補を実受付、実 batch、復元、公開に接続せず runtime off を維持する。
 
-未接続の v3 日次処理候補は、論理無効化・全 session 失効・DB の処理時刻・本人/申込/受付確定操作と台帳 digest を含む不変の完了候補を同一 DB transaction に保存し、完了操作 ID は共通 namespace で衝突を防ぐ。DB 時刻は commit 時刻ではない。DB commit 後に外部へ完了証跡を確定する機能は未実装であり、この行だけで外部の真正性・復元・公開を許可しない。旧完了・不一致や未確定を再試行で成功扱いしない。
+未接続の v3 日次処理候補は、論理無効化・全 session 失効・DB の処理時刻・本人/申込/受付確定操作と台帳 digest を含む不変の完了候補を同一 DB transaction に保存し、完了操作 ID は共通 namespace で衝突を防ぐ。DB 時刻は commit 時刻ではない。DB commit 後に外部へ完了証跡を記録する未接続候補はあるが、この行や候補だけで外部の真正性・復元・公開を許可しない。旧完了・不一致や未確定を再試行で成功扱いしない。
 
 同意撤回と外部記録の実装候補では、AWS 管理者と運用者ホストが正当に管理されていることを実用上の信頼前提とする。管理者侵害への完全耐性は完了条件に含めない。一方、通常の writer の排他、証跡の接続先と最新性、障害時の停止は別途確認し、前提だけで実機や運用の検証を省略しない。未接続の DB candidate は同意撤回と固定 intent を同一 transaction に作成するが、外部記録の確定を意味しない。既存 API 経路は接続せず、runtime には書込み権限を与えない。
+
+未接続の同意撤回 reconciliation 候補は、固定 intent の witness 後、同じ lease を保持して外部 owner state の同意撤回と未完送信数を強整合に確認する。外部 lease と PostgreSQL commit の原子性を確立できないため、未完ゼロでも drain receipt を新規に確定せず、pending を解除しない。既存の local receipt があっても、DB guard は現行・旧 binary 双方の解除を拒否する。実運用で排他と失効不能期間、障害時の復旧を保証する別の実行境界が必要である。復元 candidate でも撤回は pending のまま再適用する。drain receipt 不在は未確認の正常な状態として扱い、存在する場合は全列を照合する。撤回後の再同意履歴は現在の保留 guard と矛盾するため保留し、外部台帳・IAM・全 writer の排他や drain を証明したものとしない。

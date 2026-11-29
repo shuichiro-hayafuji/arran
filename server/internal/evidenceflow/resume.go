@@ -67,6 +67,19 @@ func same(a, b restoreevidence.Entry) bool {
 // exact event is independently re-read and the journal confirms its receipt.
 // No caller may infer a right to apply a withdrawal or perform an AI send.
 func Resume(ctx context.Context, j Journal, a Authority, ownerID, operationID string) (result error) {
+	return resumeWithWitnessCheck(ctx, j, a, ownerID, operationID, nil)
+}
+
+// ResumeWithWitnessCheck runs check after the local witness while the same
+// external lease is held. The check grants no runtime or publication right.
+func ResumeWithWitnessCheck(ctx context.Context, j Journal, a Authority, ownerID, operationID string, check func(context.Context, Lease, restoreevidence.Entry) error) error {
+	if check == nil {
+		return ErrUnconfirmed
+	}
+	return resumeWithWitnessCheck(ctx, j, a, ownerID, operationID, check)
+}
+
+func resumeWithWitnessCheck(ctx context.Context, j Journal, a Authority, ownerID, operationID string, check func(context.Context, Lease, restoreevidence.Entry) error) (result error) {
 	if j == nil || a == nil || ownerID == "" || operationID == "" {
 		return ErrUnconfirmed
 	}
@@ -143,6 +156,9 @@ func Resume(ctx context.Context, j Journal, a Authority, ownerID, operationID st
 		return ErrUnconfirmed
 	}
 	if err = j.Witness(ctx, lease, intent, event); err != nil {
+		return ErrUnconfirmed
+	}
+	if check != nil && (lease.Valid(ctx) != nil || check(ctx, lease, event) != nil || lease.Valid(ctx) != nil) {
 		return ErrUnconfirmed
 	}
 	return nil

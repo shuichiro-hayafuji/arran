@@ -61,6 +61,9 @@ func TestRestoreCandidateReapply(t *testing.T) {
 		if _, err := r.db.Exec(`INSERT INTO consent_withdrawal_candidates(user_id,operation_id,owner_id,ledger_id,policy_version,requested_policy_version) VALUES($1,$2,$3,$4,$5,$5)`, x.user, x.e.OperationID, x.e.OwnerID, x.e.LedgerID, x.e.PolicyVersion); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := r.db.Exec(`INSERT INTO consent_withdrawal_drains(user_id,operation_id,owner_id,ledger_id,event_generation,event_digest) VALUES($1,$2,$3,$4,$5,$6)`, x.user, x.e.OperationID, x.e.OwnerID, x.e.LedgerID, int64(x.e.Generation), x.e.Digest); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := r.RefreshWithdrawalBatchHealth(base); err != nil {
 		t.Fatal(err)
@@ -130,7 +133,11 @@ func TestRestoreCandidateReapply(t *testing.T) {
 	// Simulate a candidate image where post-receipt account/session changes were lost.
 	exec(`UPDATE users SET is_active=TRUE WHERE id=701`)
 	exec(`INSERT INTO auth_sessions(token_hash,user_id,password_hash,expires_at) VALUES('restore-test',701,'synthetic',clock_timestamp()+interval '1 day')`)
+	// The fixture represents a stale restored grant predating the DB guard.
+	exec(`ALTER TABLE ai_user_consents DISABLE TRIGGER protect_unwitnessed_consent_withdrawal`)
 	exec(`INSERT INTO ai_user_consents(user_id,granted_version) VALUES(701,'v1'),(702,'v1')`)
+	exec(`ALTER TABLE ai_user_consents ENABLE TRIGGER protect_unwitnessed_consent_withdrawal`)
+
 	bad := input
 	bad.CandidateID = "55555555555555555555555555555555"
 	bad.Records = append([]restoreevidence.MixedRecord(nil), input.Records...)
@@ -219,11 +226,16 @@ func TestRestoreCandidateReapply(t *testing.T) {
 	locker.Rollback()
 	// Candidate rows must all be present, witnessed and match the external event.
 	exec(`ALTER TABLE consent_withdrawal_candidates DISABLE TRIGGER consent_withdrawal_candidates_immutable`)
+	exec(`ALTER TABLE consent_withdrawal_drains DISABLE TRIGGER consent_withdrawal_drains_immutable`)
+	exec(`DELETE FROM consent_withdrawal_drains WHERE operation_id=$1`, c2.OperationID)
+	exec(`ALTER TABLE consent_withdrawal_drains ENABLE TRIGGER consent_withdrawal_drains_immutable`)
 	exec(`DELETE FROM consent_withdrawal_candidates WHERE operation_id=$1`, c2.OperationID)
 	if r.reapplyRestoreCandidate(base, input) == nil {
 		t.Fatal("missing consent candidate accepted")
 	}
 	exec(`INSERT INTO consent_withdrawal_candidates(user_id,operation_id,owner_id,ledger_id,policy_version,requested_policy_version) VALUES(702,$1,$2,$3,'v1','v1')`, c2.OperationID, other, ledger)
+	exec(`INSERT INTO consent_withdrawal_drains(user_id,operation_id,owner_id,ledger_id,event_generation,event_digest) VALUES(702,$1,$2,$3,$4,$5)`, c2.OperationID, other, ledger, int64(c2.Generation), c2.Digest)
+
 	exec(`UPDATE consent_withdrawal_candidates SET ledger_id=repeat('f',32) WHERE operation_id=$1`, c2.OperationID)
 	if r.reapplyRestoreCandidate(base, input) == nil {
 		t.Fatal("inconsistent consent candidate accepted")
@@ -329,6 +341,21 @@ func TestRestoreCandidateReapply(t *testing.T) {
 	exec(`ALTER TABLE evidence_operation_namespace DISABLE TRIGGER evidence_operation_namespace_immutable`)
 	exec(`DELETE FROM evidence_operation_namespace WHERE operation_id=repeat('8',32)`)
 	exec(`ALTER TABLE evidence_operation_namespace ENABLE TRIGGER evidence_operation_namespace_immutable`)
+	// A later grant conflicts with the unconditional candidate hold guard.
+	later := restoreevidence.Entry{LedgerID: ledger, OwnerID: other, OperationID: "55555555555555555555555555555555", Kind: "consent_granted", PolicyVersion: "v1", Generation: completion.Generation + 1, Previous: completion.Digest}
+	later.Digest = restoreevidence.Digest(later)
+	exec(`INSERT INTO evidence_intents(user_id,operation_id,owner_id,ledger_id,kind,policy_version,state,attempt_generation,attempt_previous,attempt_digest,event_generation,event_digest) VALUES(702,$1,$2,$3,$4,$5,'witnessed',$6,$7,$8,$6,$8)`, later.OperationID, other, ledger, later.Kind, later.PolicyVersion, int64(later.Generation), later.Previous, later.Digest)
+	regrant := input
+	regrant.Records = append(append([]restoreevidence.MixedRecord{}, input.Records...), restoreevidence.MixedRecord{Version: 1, V1: &later})
+	regrant.Head.Generation = later.Generation
+	regrant.Head.Digest = later.Digest
+	if r.reapplyRestoreCandidate(base, regrant) == nil {
+		t.Fatal("later grant with held candidate accepted")
+	}
+	exec(`DELETE FROM evidence_intents WHERE operation_id=$1`, later.OperationID)
+	exec(`ALTER TABLE evidence_operation_namespace DISABLE TRIGGER evidence_operation_namespace_immutable`)
+	exec(`DELETE FROM evidence_operation_namespace WHERE operation_id=$1`, later.OperationID)
+	exec(`ALTER TABLE evidence_operation_namespace ENABLE TRIGGER evidence_operation_namespace_immutable`)
 	// A missing immutable attempt cannot be recreated from external evidence.
 	exec(`CREATE TABLE saved_completion_attempt AS SELECT * FROM withdrawal_completion_attempts WHERE user_id=701`)
 	exec(`ALTER TABLE withdrawal_completion_attempts DISABLE TRIGGER withdrawal_completion_attempts_immutable`)
@@ -345,7 +372,10 @@ func TestRestoreCandidateReapply(t *testing.T) {
 		t.Fatal("unknown user accepted")
 	}
 	exec(`DELETE FROM users WHERE id=703`)
+	exec(`ALTER TABLE ai_consent_inflight DISABLE TRIGGER protect_unwitnessed_consent_send`)
 	exec(`INSERT INTO ai_consent_inflight(id,user_id,version) VALUES('unknown-send',701,'v1')`)
+	exec(`ALTER TABLE ai_consent_inflight ENABLE TRIGGER protect_unwitnessed_consent_send`)
+
 	if r.reapplyRestoreCandidate(base, input) == nil {
 		t.Fatal("inflight accepted")
 	}
@@ -408,7 +438,7 @@ func TestRestoreCandidateReapply(t *testing.T) {
 		t.Fatal("apply", err)
 	}
 	var safe, withdrawn bool
-	if err = r.db.QueryRow(`SELECT NOT is_active AND NOT EXISTS(SELECT 1 FROM auth_sessions WHERE user_id=701),(SELECT granted_version IS NULL AND NOT withdrawal_pending FROM ai_user_consents WHERE user_id=701) FROM users WHERE id=701`).Scan(&safe, &withdrawn); err != nil || !safe || !withdrawn {
+	if err = r.db.QueryRow(`SELECT NOT is_active AND NOT EXISTS(SELECT 1 FROM auth_sessions WHERE user_id=701),(SELECT granted_version IS NULL AND withdrawal_pending FROM ai_user_consents WHERE user_id=701) FROM users WHERE id=701`).Scan(&safe, &withdrawn); err != nil || !safe || !withdrawn {
 		t.Fatal("reapplication incomplete", err)
 	}
 	_, secondErr := r.db.Exec(`INSERT INTO restore_candidate_runs(run_id,candidate_id,ledger_id,head_generation,head_digest,plan_digest) SELECT repeat('9',32),repeat('8',32),ledger_id,head_generation,head_digest,plan_digest FROM restore_candidate_runs`)

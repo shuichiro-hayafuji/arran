@@ -214,19 +214,24 @@ func TestConsentWithdrawalCandidate(t *testing.T) {
 		t.Fatal("send after missing namespace")
 	}
 	exec(`INSERT INTO evidence_operation_namespace(operation_id,owner_user_id,source) VALUES($1,701,'intent')`, op)
-	exec(`CREATE FUNCTION suppress_finish_consent() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NOT NEW.withdrawal_pending THEN RETURN NULL; END IF; RETURN NEW; END $$`)
-	exec(`CREATE TRIGGER suppress_finish_consent BEFORE UPDATE ON ai_user_consents FOR EACH ROW EXECUTE FUNCTION suppress_finish_consent()`)
-	if done, err := r.finishConsentWithdrawal(a, 701); err == nil || done {
-		t.Fatal("suppressed finish accepted")
+	if done, err := r.finishConsentWithdrawal(a, 701); err != nil || done {
+		t.Fatal("witness without external drain cleared pending", err)
 	}
-	exec(`DROP TRIGGER suppress_finish_consent ON ai_user_consents`)
-	exec(`DROP FUNCTION suppress_finish_consent()`)
-	if done, err := r.finishConsentWithdrawal(a, 701); err != nil || !done {
-		t.Fatal("valid local witness did not finish", err)
+	if _, err := r.db.Exec(`UPDATE ai_user_consents SET withdrawal_pending=FALSE WHERE user_id=701`); err == nil {
+		t.Fatal("old finish without drain accepted")
 	}
-	if err := r.GrantConsent(a, 701, "v1"); err != nil {
-		t.Fatal("regrant after synthetic witness", err)
+	// Synthetic drain receipt exercises local guard only; it is not an external proof.
+	exec(`INSERT INTO consent_withdrawal_drains(user_id,operation_id,owner_id,ledger_id,event_generation,event_digest) VALUES(701,$1,$2,$3,1,$4)`, op, owner, ledger, e.Digest)
+	if done, err := r.finishConsentWithdrawal(a, 701); err != nil || done {
+		t.Fatal("untrusted drain receipt released pending", err)
 	}
+	if _, err := r.db.Exec(`UPDATE ai_user_consents SET withdrawal_pending=FALSE WHERE user_id=701`); err == nil {
+		t.Fatal("old SQL accepted local drain receipt")
+	}
+	// Simulate an already regranted historical image: retry must not revoke it.
+	exec(`ALTER TABLE ai_user_consents DISABLE TRIGGER protect_unwitnessed_consent_withdrawal`)
+	exec(`UPDATE ai_user_consents SET granted_version='v1',withdrawal_pending=FALSE WHERE user_id=701`)
+	exec(`ALTER TABLE ai_user_consents ENABLE TRIGGER protect_unwitnessed_consent_withdrawal`)
 	if err := r.beginConsentWithdrawalCandidate(a, 701, ledger, op, "v1"); err != nil {
 		t.Fatal("historical retry after regrant", err)
 	}
@@ -235,6 +240,19 @@ func TestConsentWithdrawalCandidate(t *testing.T) {
 	if err := r.db.QueryRow(`SELECT granted_version,withdrawal_pending FROM ai_user_consents WHERE user_id=701`).Scan(&current, &stillPending); err != nil || current != "v1" || stillPending {
 		t.Fatal("retry changed regrant", err)
 	}
+	exec(`UPDATE ai_user_consents SET granted_version=NULL,withdrawal_pending=TRUE WHERE user_id=701`)
+	// The old path without any candidate still checks update suppression.
+	legacy := identity.WithUser(base, 713)
+	if err := r.beginConsentWithdrawal(legacy, 713); err != nil {
+		t.Fatal(err)
+	}
+	exec(`CREATE FUNCTION suppress_finish_consent() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NOT NEW.withdrawal_pending THEN RETURN NULL; END IF; RETURN NEW; END $$`)
+	exec(`CREATE TRIGGER suppress_finish_consent BEFORE UPDATE ON ai_user_consents FOR EACH ROW EXECUTE FUNCTION suppress_finish_consent()`)
+	if done, err := r.finishConsentWithdrawal(legacy, 713); err == nil || done {
+		t.Fatal("suppressed finish accepted")
+	}
+	exec(`DROP TRIGGER suppress_finish_consent ON ai_user_consents`)
+	exec(`DROP FUNCTION suppress_finish_consent()`)
 	// Preparing account withdrawal must not prevent a separate consent revocation.
 	if err := r.RefreshWithdrawalBatchHealth(base); err != nil {
 		t.Fatal(err)

@@ -234,6 +234,13 @@ func (r *Repository) finishConsentWithdrawal(ctx context.Context, userID int64) 
 	if !verified {
 		return false, nil
 	}
+	var missingDrain bool
+	if tx.QueryRowContext(ctx, `SELECT consent_has_unverified_candidate($1)`, userID).Scan(&missingDrain) != nil {
+		return false, errEvidenceIntentUnknown
+	}
+	if missingDrain {
+		return false, nil
+	}
 	if !pending {
 		return true, tx.Commit()
 	}

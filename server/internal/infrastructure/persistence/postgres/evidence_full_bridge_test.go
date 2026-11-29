@@ -31,10 +31,12 @@ func (bridgeIdentity) GetCallerIdentity(context.Context, *sts.GetCallerIdentityI
 }
 
 type bridgeDB struct {
-	mu         sync.Mutex
-	rows       map[string]map[string]types.AttributeValue
-	loseAppend bool
-	writes     int
+	mu                  sync.Mutex
+	rows                map[string]map[string]types.AttributeValue
+	loseAppend          bool
+	failState           bool
+	dropLeaseAfterState bool
+	writes              int
 }
 
 func (*bridgeDB) DescribeTable(context.Context, *dynamodb.DescribeTableInput, ...func(*dynamodb.Options)) (*dynamodb.DescribeTableOutput, error) {
@@ -49,6 +51,13 @@ func (d *bridgeDB) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...fu
 		return nil, errors.New("weak read")
 	}
 	k := in.Key["pk"].(*types.AttributeValueMemberS).Value
+	if d.failState && strings.HasPrefix(k, "STATE#") {
+		return nil, errors.New("state read unavailable")
+	}
+	if d.dropLeaseAfterState && strings.HasPrefix(k, "STATE#") {
+		parts := strings.Split(k, "#")
+		delete(d.rows, "LEASE#"+parts[1])
+	}
 	return &dynamodb.GetItemOutput{Item: d.rows[k]}, nil
 }
 func sattr(v types.AttributeValue) string {
@@ -76,7 +85,8 @@ func (d *bridgeDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWr
 				condition := *it.Update.ConditionExpression
 				validRequest := condition == "#init = :one AND #withdrawal = :zero AND #pending >= :zero AND attribute_type(#consent, :stringType) AND #pending = :zero" && row != nil && row["withdrawal"].(*types.AttributeValueMemberN).Value == "0"
 				validCompletion := condition == "#init = :one AND #withdrawal = :one AND #pending = :zero AND attribute_type(#consent, :stringType)" && row != nil && row["withdrawal"].(*types.AttributeValueMemberN).Value == "1"
-				if (!validRequest && !validCompletion) || (*it.Update.UpdateExpression != "SET #consent = :policy" && *it.Update.UpdateExpression != "SET #withdrawal = :one") || row["initialized"].(*types.AttributeValueMemberN).Value != "1" || row["pending"].(*types.AttributeValueMemberN).Value != "0" {
+				validRevoke := condition == "#init = :one AND (#withdrawal = :zero OR #withdrawal = :one) AND #pending >= :zero AND attribute_type(#consent, :stringType)" && row != nil && (row["withdrawal"].(*types.AttributeValueMemberN).Value == "0" || row["withdrawal"].(*types.AttributeValueMemberN).Value == "1")
+				if (!validRequest && !validCompletion && !validRevoke) || (*it.Update.UpdateExpression != "SET #consent = :policy" && *it.Update.UpdateExpression != "SET #consent = :empty" && *it.Update.UpdateExpression != "SET #withdrawal = :one") || row["initialized"].(*types.AttributeValueMemberN).Value != "1" || (!validRevoke && row["pending"].(*types.AttributeValueMemberN).Value != "0") {
 					return nil, errors.New("owner state unavailable")
 				}
 				if _, ok := row["consent_version"].(*types.AttributeValueMemberS); !ok {
@@ -178,6 +188,8 @@ func (d *bridgeDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWr
 			if strings.HasPrefix(k, "STATE#") {
 				if *it.Update.UpdateExpression == "SET #withdrawal = :one" {
 					d.rows[k]["withdrawal"] = v[":one"]
+				} else if *it.Update.UpdateExpression == "SET #consent = :empty" {
+					d.rows[k]["consent_version"] = v[":empty"]
 				} else {
 					d.rows[k]["consent_version"] = v[":policy"]
 				}

@@ -254,7 +254,7 @@ func TestWithdrawalV2PreparationSourceMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = r.db.DB.ExecContext(ctx, `DROP TRIGGER protect_unwitnessed_consent_send ON ai_consent_inflight; DROP FUNCTION protect_unwitnessed_consent_send(); DROP TRIGGER protect_unwitnessed_consent_withdrawal ON ai_user_consents; DROP FUNCTION protect_unwitnessed_consent_withdrawal(); DROP FUNCTION consent_has_unverified_candidate(BIGINT); DROP FUNCTION consent_candidate_event_digest(TEXT,TEXT,TEXT,TEXT,TEXT,BIGINT); DROP TRIGGER protect_consent_withdrawal_candidate_intent ON evidence_intents; DROP TABLE consent_withdrawal_candidates; DROP FUNCTION protect_consent_withdrawal_candidate_intent(); DROP TABLE restore_candidate_runs; DROP TABLE withdrawal_completion_attempts; DROP TABLE withdrawal_completion_candidates; DROP TABLE withdrawal_materialization_candidates; DROP TABLE withdrawal_admission_confirmations; DROP TABLE withdrawal_admission_attempts; DROP TABLE withdrawal_admission_candidates`); err != nil {
+	if _, err = r.db.DB.ExecContext(ctx, `DROP TRIGGER protect_unwitnessed_consent_send ON ai_consent_inflight; DROP FUNCTION protect_unwitnessed_consent_send(); DROP TRIGGER protect_unwitnessed_consent_withdrawal ON ai_user_consents; DROP FUNCTION protect_unwitnessed_consent_withdrawal(); DROP FUNCTION consent_has_unverified_candidate(BIGINT); DROP FUNCTION consent_candidate_event_digest(TEXT,TEXT,TEXT,TEXT,TEXT,BIGINT); DROP TRIGGER protect_consent_withdrawal_candidate_intent ON evidence_intents; DROP TABLE consent_withdrawal_drains; DROP TABLE consent_withdrawal_candidates; DROP FUNCTION protect_consent_withdrawal_candidate_intent(); DROP TABLE restore_candidate_runs; DROP TABLE withdrawal_completion_attempts; DROP TABLE withdrawal_completion_candidates; DROP TABLE withdrawal_materialization_candidates; DROP TABLE withdrawal_admission_confirmations; DROP TABLE withdrawal_admission_attempts; DROP TABLE withdrawal_admission_candidates`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = r.db.DB.ExecContext(ctx, `DROP TRIGGER evidence_intent_reserve_operation ON evidence_intents; DROP TRIGGER evidence_intent_identity_immutable ON evidence_intents; DROP TABLE evidence_operation_namespace`); err != nil {
@@ -266,7 +266,7 @@ func TestWithdrawalV2PreparationSourceMigration(t *testing.T) {
 	if _, err = r.db.DB.ExecContext(ctx, `ALTER TABLE evidence_intents DROP COLUMN preparation_source`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = r.db.DB.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version IN (25,26,27,28,29,30,31,32,33,34)`); err != nil {
+	if _, err = r.db.DB.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version IN (25,26,27,28,29,30,31,32,33,34,35)`); err != nil {
 		t.Fatal(err)
 	}
 	p := withdrawalV2Payload{OwnerID: owner, LedgerID: "0123456789abcdef0123456789abcdef", OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: "withdrawal_requested", RequestedAt: "2020-01-01T00:00:00Z"}

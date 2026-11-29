@@ -9,6 +9,7 @@ import (
 	"github.com/shuichirohayafuji/spendable-today/server/internal/evidenceauthority"
 	"github.com/shuichirohayafuji/spendable-today/server/internal/evidenceflow"
 	"github.com/shuichirohayafuji/spendable-today/server/internal/restoreevidence"
+	"strings"
 	"testing"
 )
 
@@ -21,9 +22,10 @@ func (stubIdentity) GetCallerIdentity(context.Context, *sts.GetCallerIdentityInp
 }
 
 type stubDB struct {
-	token string
-	rows  map[string]map[string]types.AttributeValue
-	fail  bool
+	token          string
+	rows           map[string]map[string]types.AttributeValue
+	fail           bool
+	advanceOnState bool
 }
 
 func (*stubDB) DescribeTable(context.Context, *dynamodb.DescribeTableInput, ...func(*dynamodb.Options)) (*dynamodb.DescribeTableOutput, error) {
@@ -36,6 +38,10 @@ func (d *stubDB) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func
 		return nil, errors.New("read failed")
 	}
 	pk := in.Key["pk"].(*types.AttributeValueMemberS).Value
+	if d.advanceOnState && strings.HasPrefix(pk, "STATE#") {
+		d.rows["HEAD#0123456789abcdef0123456789abcdef"]["generation"] = &types.AttributeValueMemberN{Value: "2"}
+		d.rows["HEAD#0123456789abcdef0123456789abcdef"]["digest"] = &types.AttributeValueMemberS{Value: strings.Repeat("f", 64)}
+	}
 	if pk == "LEASE#0123456789abcdef0123456789abcdef" {
 		return &dynamodb.GetItemOutput{Item: map[string]types.AttributeValue{"token": &types.AttributeValueMemberS{Value: d.token}}}, nil
 	}
@@ -113,8 +119,20 @@ func TestBridgeBindsTableLedgerAndSession(t *testing.T) {
 	}
 	fenceKey := "FENCED#" + id + "#" + stored.OperationID
 	db.rows[fenceKey] = map[string]types.AttributeValue{"pk": sv(fenceKey), "owner_id": sv(stored.OwnerID), "kind": sv(stored.Kind), "digest": sv(stored.Digest), "generation": &types.AttributeValueMemberN{Value: "1"}, "format_version": &types.AttributeValueMemberN{Value: "1"}}
+	if state, _, err := b.Lookup(ctx, lease, expected); err == nil || state != evidenceflow.Unknown {
+		t.Fatal("missing head accepted")
+	}
+	headKey := "HEAD#" + id
+	db.rows[headKey] = map[string]types.AttributeValue{"pk": sv(headKey), "generation": &types.AttributeValueMemberN{Value: "1"}, "digest": sv(stored.Digest)}
 	if state, got, err := b.Lookup(ctx, lease, expected); err != nil || state != evidenceflow.Found || got != stored {
 		t.Fatal("found receipt not propagated")
+	}
+	db.rows[headKey]["digest"] = sv("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+	if state, _, err := b.Lookup(ctx, lease, expected); err == nil || state != evidenceflow.Unknown {
+		t.Fatal("mismatched head accepted")
+	}
+	if _, err := lease.ConfirmOperation(ctx, expected); err == nil {
+		t.Fatal("mismatched head confirmed")
 	}
 	other, _ := New(authority, "evidence", id)
 	if _, _, err := other.Lookup(ctx, lease, expected); err == nil {
@@ -177,5 +195,60 @@ func TestBridgeAppendRequiresOwnerState(t *testing.T) {
 	db.rows["STATE#"+id+"#"+owner] = map[string]types.AttributeValue{"initialized": &types.AttributeValueMemberN{Value: "1"}, "withdrawal": &types.AttributeValueMemberN{Value: "0"}, "pending": &types.AttributeValueMemberN{Value: "0"}, "consent_version": &types.AttributeValueMemberS{Value: ""}}
 	if err := b.Append(ctx, l, restoreevidence.Head{LedgerID: id}, e); err != nil {
 		t.Fatalf("known owner state rejected: %v", err)
+	}
+}
+
+func TestConsentDrainChecksEventAndStableHead(t *testing.T) {
+	ctx := context.Background()
+	id, owner := "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
+	cfg := evidenceauthority.Config{Account: "123456789012", Region: "ap-northeast-1", Table: "evidence", TableID: "fixture-id", LedgerID: id, PrincipalARN: "arn:aws:iam::123456789012:user/fixture"}
+	db := &stubDB{}
+	authority, err := evidenceauthority.Open(ctx, db, stubIdentity{}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := New(authority, "evidence", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := restoreevidence.Entry{LedgerID: id, OwnerID: owner, OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: "consent_withdrawn", PolicyVersion: "v1", Generation: 1}
+	e.Digest = restoreevidence.Digest(e)
+	lease, err := b.Acquire(ctx, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sv := func(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
+	nv := func(v string) types.AttributeValue { return &types.AttributeValueMemberN{Value: v} }
+	op := "OP#" + id + "#" + e.OperationID
+	event := "EVENT#" + id + "#00000000000000000001"
+	fence := "FENCED#" + id + "#" + e.OperationID
+	state := "STATE#" + id + "#" + owner
+	head := "HEAD#" + id
+	db.rows = map[string]map[string]types.AttributeValue{head: {"pk": sv(head), "generation": nv("1"), "digest": sv(e.Digest)}, op: {"pk": sv(op), "owner_id": sv(owner), "kind": sv(e.Kind), "policy_version": sv("v1"), "generation": nv("1"), "digest": sv(e.Digest)}, event: {"pk": sv(event), "ledger_id": sv(id), "owner_id": sv(owner), "operation_id": sv(e.OperationID), "related_operation_id": sv(""), "policy_version": sv("v1"), "kind": sv(e.Kind), "generation": nv("1"), "previous": sv(""), "digest": sv(e.Digest)}, fence: {"pk": sv(fence), "owner_id": sv(owner), "kind": sv(e.Kind), "digest": sv(e.Digest), "generation": nv("1"), "format_version": nv("1")}, state: {"pk": sv(state), "initialized": nv("1"), "withdrawal": nv("1"), "pending": nv("0"), "consent_version": sv("")}}
+	if done, err := b.ConfirmConsentDrain(ctx, lease, e); err != nil || !done {
+		t.Fatal("valid drain", err)
+	}
+	saved := db.rows[op]
+	delete(db.rows, op)
+	if _, err = b.ConfirmConsentDrain(ctx, lease, e); err == nil {
+		t.Fatal("missing operation accepted")
+	}
+	db.rows[op] = saved
+	wrong := e
+	wrong.OwnerID = "11111111111111111111111111111111"
+	wrong.Digest = restoreevidence.Digest(wrong)
+	if _, err = b.ConfirmConsentDrain(ctx, lease, wrong); err == nil {
+		t.Fatal("other owner accepted")
+	}
+	wrong = e
+	wrong.Generation = 2
+	wrong.Previous = e.Digest
+	wrong.Digest = restoreevidence.Digest(wrong)
+	if _, err = b.ConfirmConsentDrain(ctx, lease, wrong); err == nil {
+		t.Fatal("wrong generation accepted")
+	}
+	db.advanceOnState = true
+	if _, err = b.ConfirmConsentDrain(ctx, lease, e); err == nil {
+		t.Fatal("changed head accepted")
 	}
 }

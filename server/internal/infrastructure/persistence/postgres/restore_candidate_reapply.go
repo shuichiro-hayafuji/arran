@@ -28,6 +28,9 @@ type restoreCandidateOwner struct {
 type restoreConsentCandidate struct {
 	User                                        int64
 	Operation, Owner, Ledger, Policy, Requested string
+	DrainPresent                                bool
+	DrainGeneration                             int64
+	DrainDigest                                 string
 }
 type restoreCandidatePlan struct {
 	Candidate         string
@@ -60,7 +63,7 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 	}
 	defer tx.Rollback()
 	// Lock against phantoms and concurrent writes, not as a claim of external isolation.
-	tables := []string{"users", "auth_sessions", "ai_user_consents", "ai_consent_policy_versions", "ai_consent_inflight", "consent_withdrawal_candidates", "ai_usage_operations", "chat_requests", "admin_notifications", "sync_consultation_reservations", "withdrawal_requests", "evidence_intents", "evidence_operation_namespace", "withdrawal_v2_cancellations", "withdrawal_admission_candidates", "withdrawal_admission_attempts", "withdrawal_admission_confirmations", "withdrawal_materialization_candidates", "withdrawal_completion_candidates", "withdrawal_completion_attempts", "restore_candidate_runs"}
+	tables := []string{"users", "auth_sessions", "ai_user_consents", "ai_consent_policy_versions", "ai_consent_inflight", "consent_withdrawal_candidates", "consent_withdrawal_drains", "ai_usage_operations", "chat_requests", "admin_notifications", "sync_consultation_reservations", "withdrawal_requests", "evidence_intents", "evidence_operation_namespace", "withdrawal_v2_cancellations", "withdrawal_admission_candidates", "withdrawal_admission_attempts", "withdrawal_admission_confirmations", "withdrawal_materialization_candidates", "withdrawal_completion_candidates", "withdrawal_completion_attempts", "restore_candidate_runs"}
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout='5s'`); err != nil {
 		return fail()
 	}
@@ -203,7 +206,14 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 		if checkConsentCandidateBudget(ctx, tx, len(externalRevokes), 16*1024*1024) != nil {
 			return nil, fail()
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT user_id,operation_id,owner_id,ledger_id,policy_version,requested_policy_version FROM consent_withdrawal_candidates ORDER BY operation_id`)
+		// A missing drain is the normal unconfirmed state. Existing rows are
+		// bounded in SQL before reading their fields and must match exactly.
+		var drains int64
+		var validDrains bool
+		if tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(bool_and(operation_id ~ '^[0-9a-f]{32}$' AND owner_id ~ '^[0-9a-f]{32}$' AND ledger_id ~ '^[0-9a-f]{32}$' AND event_digest ~ '^[0-9a-f]{64}$' AND event_generation>0),TRUE) FROM consent_withdrawal_drains`).Scan(&drains, &validDrains) != nil || drains > int64(len(externalRevokes)) || !validDrains {
+			return nil, fail()
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT c.user_id,c.operation_id,c.owner_id,c.ledger_id,c.policy_version,c.requested_policy_version,d.user_id,d.owner_id,d.ledger_id,d.event_generation,d.event_digest FROM consent_withdrawal_candidates c LEFT JOIN consent_withdrawal_drains d ON d.user_id=c.user_id AND d.operation_id=c.operation_id ORDER BY c.operation_id`)
 		if err != nil {
 			return nil, fail()
 		}
@@ -211,7 +221,9 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 		seen := map[string]bool{}
 		for rows.Next() {
 			var c restoreConsentCandidate
-			if rows.Scan(&c.User, &c.Operation, &c.Owner, &c.Ledger, &c.Policy, &c.Requested) != nil {
+			var drainUser, drainGeneration sql.NullInt64
+			var drainOwner, drainLedger, drainDigest sql.NullString
+			if rows.Scan(&c.User, &c.Operation, &c.Owner, &c.Ledger, &c.Policy, &c.Requested, &drainUser, &drainOwner, &drainLedger, &drainGeneration, &drainDigest) != nil {
 				rows.Close()
 				return nil, fail()
 			}
@@ -220,6 +232,15 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 			if !ok || !ownerOK || seen[c.Operation] || c.User != id || e.OwnerID != c.Owner || e.LedgerID != c.Ledger || e.PolicyVersion != c.Policy || c.Requested == "" {
 				rows.Close()
 				return nil, fail()
+			}
+			if drainUser.Valid || drainOwner.Valid || drainLedger.Valid || drainGeneration.Valid || drainDigest.Valid {
+				if !drainUser.Valid || drainUser.Int64 != c.User || !drainOwner.Valid || drainOwner.String != c.Owner || !drainLedger.Valid || drainLedger.String != c.Ledger || !drainGeneration.Valid || drainGeneration.Int64 <= 0 || uint64(drainGeneration.Int64) != e.Generation || !drainDigest.Valid || drainDigest.String != e.Digest {
+					rows.Close()
+					return nil, fail()
+				}
+				c.DrainPresent = true
+				c.DrainGeneration = drainGeneration.Int64
+				c.DrainDigest = drainDigest.String
 			}
 			seen[c.Operation] = true
 			all = append(all, c)
@@ -231,6 +252,15 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 		err = rows.Err()
 		rows.Close()
 		if err != nil || len(seen) != len(externalRevokes) {
+			return nil, fail()
+		}
+		var seenDrains int64
+		for _, c := range all {
+			if c.DrainPresent {
+				seenDrains++
+			}
+		}
+		if seenDrains != drains {
 			return nil, fail()
 		}
 		for _, c := range all {
@@ -296,12 +326,20 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 		}
 		return nil
 	}
+	candidateOwners := map[string]bool{}
+	for _, candidate := range consentSnapshot {
+		candidateOwners[candidate.Owner] = true
+	}
 	plan := restoreCandidatePlan{Candidate: in.CandidateID, Head: in.Head, ConsentCandidates: consentSnapshot}
 	for _, p := range people {
 		cv, known := consent[p.owner]
 		if !known || !seen[p.owner] {
 			return fail()
 		}
+		if cv != "" && candidateOwners[p.owner] {
+			return fail()
+		}
+
 		busy, err := withdrawalUnresolvedWork(ctx, tx, p.id)
 		if err != nil || busy {
 			return fail()
@@ -358,7 +396,7 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 	}
 	for _, p := range plan.Owners {
 		if p.Consent == "" {
-			res, err := tx.ExecContext(ctx, `INSERT INTO ai_user_consents(user_id,granted_version,withdrawal_pending) VALUES($1,NULL,FALSE) ON CONFLICT(user_id) DO UPDATE SET granted_version=NULL,withdrawal_pending=FALSE,updated_at=CURRENT_TIMESTAMP`, p.User)
+			res, err := tx.ExecContext(ctx, `INSERT INTO ai_user_consents(user_id,granted_version,withdrawal_pending) VALUES($1,NULL,TRUE) ON CONFLICT(user_id) DO UPDATE SET granted_version=NULL,withdrawal_pending=TRUE,updated_at=CURRENT_TIMESTAMP`, p.User)
 			if err != nil {
 				return fail()
 			}
@@ -367,7 +405,7 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 				return fail()
 			}
 			var ok bool
-			if tx.QueryRowContext(ctx, `SELECT granted_version IS NULL AND NOT withdrawal_pending FROM ai_user_consents WHERE user_id=$1`, p.User).Scan(&ok) != nil || !ok {
+			if tx.QueryRowContext(ctx, `SELECT granted_version IS NULL AND withdrawal_pending FROM ai_user_consents WHERE user_id=$1`, p.User).Scan(&ok) != nil || !ok {
 				return fail()
 			}
 		}
@@ -431,7 +469,7 @@ func (r *Repository) reapplyRestoreCandidate(ctx context.Context, in restoreCand
 		}
 		var granted sql.NullString
 		var pending bool
-		if tx.QueryRowContext(ctx, `SELECT granted_version,withdrawal_pending FROM ai_user_consents WHERE user_id=$1`, p.User).Scan(&granted, &pending) != nil || pending || (p.Consent == "" && granted.Valid) || (p.Consent != "" && (!granted.Valid || granted.String != p.Consent)) {
+		if tx.QueryRowContext(ctx, `SELECT granted_version,withdrawal_pending FROM ai_user_consents WHERE user_id=$1`, p.User).Scan(&granted, &pending) != nil || (p.Consent == "" && (granted.Valid || !pending)) || (p.Consent != "" && (pending || !granted.Valid || granted.String != p.Consent)) {
 			return fail()
 		}
 		busy, err := withdrawalUnresolvedWork(ctx, tx, p.User)

@@ -102,6 +102,7 @@ func TestRuntimeRoleChecksMigrationsWithoutDDL(t *testing.T) {
 	exec("DROP FUNCTION " + schema + ".consent_has_unverified_candidate(BIGINT)")
 	exec("DROP FUNCTION " + schema + ".consent_candidate_event_digest(TEXT,TEXT,TEXT,TEXT,TEXT,BIGINT)")
 	exec("DROP TRIGGER protect_consent_withdrawal_candidate_intent ON " + schema + ".evidence_intents")
+	exec("DROP TABLE " + schema + ".consent_withdrawal_drains")
 	exec("DROP TABLE " + schema + ".consent_withdrawal_candidates")
 	exec("DROP FUNCTION " + schema + ".protect_consent_withdrawal_candidate_intent()")
 	exec("DROP TABLE " + schema + ".restore_candidate_runs")
@@ -198,6 +199,9 @@ func TestRuntimeRoleChecksMigrationsWithoutDDL(t *testing.T) {
 		}
 		if err := admin.QueryRowContext(ctx, "SELECT has_table_privilege($1,$2,$3)", runtimeRole, schema+".withdrawal_completion_candidates", tc.privilege).Scan(&allowed); err != nil || allowed != tc.want {
 			t.Fatalf("completion candidate %s privilege: %v %v", tc.privilege, allowed, err)
+		}
+		if err := admin.QueryRowContext(ctx, "SELECT has_table_privilege($1,$2,$3)", runtimeRole, schema+".consent_withdrawal_drains", tc.privilege).Scan(&allowed); err != nil || allowed != tc.want {
+			t.Fatalf("consent drain %s privilege: %v %v", tc.privilege, allowed, err)
 		}
 		if err := admin.QueryRowContext(ctx, "SELECT has_table_privilege($1,$2,$3)", runtimeRole, schema+".consent_withdrawal_candidates", tc.privilege).Scan(&allowed); err != nil || allowed != tc.want {
 			t.Fatalf("consent withdrawal candidate %s privilege: %v %v", tc.privilege, allowed, err)

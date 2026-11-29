@@ -161,3 +161,29 @@ func (s DynamoStore) ownerUpdate(owner, kind, policy string) (*types.Update, err
 	}
 	return &types.Update{TableName: &s.Table, Key: pk("STATE#" + s.LedgerID + "#" + owner), ConditionExpression: &condition, UpdateExpression: &update, ExpressionAttributeNames: map[string]string{"#init": "initialized", "#withdrawal": "withdrawal", "#pending": "pending", "#consent": "consent_version"}, ExpressionAttributeValues: values}, nil
 }
+
+// ReadConsentDrain observes a candidate owner state; the caller must hold the
+// verified exclusive lease and recheck it while recording the resulting receipt.
+func (s DynamoStore) ReadConsentDrain(ctx context.Context, owner string) (bool, error) {
+	if !s.valid() || !validID(owner) {
+		return false, ErrUnknown
+	}
+	k := "STATE#" + s.LedgerID + "#" + owner
+	out, err := s.Client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &s.Table, Key: pk(k), ConsistentRead: boolptr(true)})
+	if err != nil || out == nil || len(out.Item) != 5 {
+		return false, ErrUnknown
+	}
+	key, kok := out.Item["pk"].(*types.AttributeValueMemberS)
+	initialized, iok := out.Item["initialized"].(*types.AttributeValueMemberN)
+	withdrawal, wok := out.Item["withdrawal"].(*types.AttributeValueMemberN)
+	pending, pok := out.Item["pending"].(*types.AttributeValueMemberN)
+	consent, cok := out.Item["consent_version"].(*types.AttributeValueMemberS)
+	if !kok || key == nil || key.Value != k || !iok || initialized == nil || initialized.Value != "1" || !wok || withdrawal == nil || (withdrawal.Value != "0" && withdrawal.Value != "1") || !pok || pending == nil || !cok || consent == nil || consent.Value != "" {
+		return false, ErrUnknown
+	}
+	n, err := strconv.ParseUint(pending.Value, 10, 64)
+	if err != nil || strconv.FormatUint(n, 10) != pending.Value {
+		return false, ErrUnknown
+	}
+	return n == 0, nil
+}
