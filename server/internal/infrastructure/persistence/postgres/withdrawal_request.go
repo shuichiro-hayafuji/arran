@@ -183,7 +183,7 @@ func (r *Repository) RunWithdrawalBatch(ctx context.Context, now time.Time) erro
 	jst := time.FixedZone("Asia/Tokyo", 9*60*60)
 	local := now.In(jst)
 	cutoff := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, jst)
-	rows, err := gate.QueryContext(ctx, `SELECT user_id FROM withdrawal_requests WHERE completed_at IS NULL AND requested_at < $1 ORDER BY user_id`, cutoff)
+	rows, err := gate.QueryContext(ctx, `SELECT w.user_id FROM withdrawal_requests w WHERE w.completed_at IS NULL AND w.requested_at < $1 AND NOT EXISTS (SELECT 1 FROM withdrawal_materialization_candidates m WHERE m.user_id=w.user_id) AND NOT EXISTS (SELECT 1 FROM withdrawal_admission_confirmations c WHERE c.user_id=w.user_id) AND NOT EXISTS (SELECT 1 FROM withdrawal_admission_attempts a WHERE a.user_id=w.user_id) AND NOT EXISTS (SELECT 1 FROM withdrawal_admission_candidates c WHERE c.user_id=w.user_id) ORDER BY w.user_id`, cutoff)
 	if err != nil {
 		return err
 	}
@@ -238,6 +238,13 @@ func (r *Repository) completeWithdrawal(ctx context.Context, userID int64, cutof
 	}
 	if completed.Valid || !requested.Before(cutoff) {
 		return tx.Commit()
+	}
+	var candidate bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM withdrawal_materialization_candidates WHERE user_id=$1) OR EXISTS(SELECT 1 FROM withdrawal_admission_confirmations WHERE user_id=$1) OR EXISTS(SELECT 1 FROM withdrawal_admission_attempts WHERE user_id=$1) OR EXISTS(SELECT 1 FROM withdrawal_admission_candidates WHERE user_id=$1)`, userID).Scan(&candidate); err != nil {
+		return err
+	}
+	if candidate {
+		return errors.New("withdrawal remains pending: v3 candidate")
 	}
 	busy, err := withdrawalUnresolvedWork(ctx, tx, userID)
 	if err != nil {

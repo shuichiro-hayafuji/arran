@@ -61,3 +61,5 @@ v1 と v2 の未接続 owner-fenced writer 候補は、本人別 STATE 行をイ
 未接続の v3 候補は、v2 準備の本人・操作 ID・世代・digest と DB の論理受付時刻を別ドメインの digest に結び、申込ごとの重複を拒否する。DynamoDB の候補 writer は親の OP・EVENT・FENCED、本人 STATE、head を同じ transaction で検査し、readback は v3 と親の両方を確認する。mixed reader は v3 を構造検査できるが、既存の本人状態計画は準備時刻を受付時刻と誤認しないよう v3 を拒否する。DB 候補から v3 の試行を固定し、DB／外部応答が失われても同じ試行を再確認する未接続 adapter を追加した。世代の競合は自動で付け替えず手動保留とする。受付済みへの移行、時刻に基づく batch・復元への接続は未実装。AWS の真正性・排他は本候補では保証せず、本番受付を停止する。
 
 外部 v3 の厳密 readback 後に DB の境界 lock・本人 lock を取得し、固定済み候補・v3 試行・親を再照合したうえで DB 確認候補の時刻と次回 JST 0 時を不変に保存する未接続処理を追加した。外部確認は DB commit と原子的ではなく、observer と lease の真正性・他 writer の排他を証明しない。確認候補は withdrawal_requests を作らず、受付・batch・復元・公開を許可しない。旧 image や直接 AWS client の制限・候補 DB の信頼が揃うまで runtime は off とする。
+
+さらに隔離検証用の未接続 materialization 候補は、外部 v3 の再読後に本人ロック下で DB 確認候補と固定試行を再照合し、申込行と不変 receipt を同一 transaction で作成する。申込時刻は v3 の論理時刻、処理可能時刻は DB materialization 時刻の次の日本時間 0 時とする。専用 batch 候補は選出時と本人ロック後に receipt と期限を検査し、旧行や不一致を処理しない。外部の確認と DB commit は原子的でなく、lease の真正性・全 writer の排他・完了および同意の外部証跡・復元時の処理可能時刻は未解決である。この候補を実受付、実 batch、復元、公開に接続せず runtime off を維持する。

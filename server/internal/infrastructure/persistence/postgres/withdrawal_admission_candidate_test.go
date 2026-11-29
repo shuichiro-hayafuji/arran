@@ -165,7 +165,7 @@ func TestWithdrawalNamespaceMigrationWaitsForOldWriter(t *testing.T) {
 	}
 	r := openReconciliationRepository(t)
 	ctx := context.Background()
-	for _, q := range []string{`DROP TABLE withdrawal_admission_confirmations`, `DROP TABLE withdrawal_admission_attempts`, `DROP TABLE withdrawal_admission_candidates`, `DROP TRIGGER evidence_intent_reserve_operation ON evidence_intents`, `DROP TRIGGER evidence_intent_identity_immutable ON evidence_intents`, `DROP TABLE evidence_operation_namespace`, `DELETE FROM schema_migrations WHERE version IN (27,28,29)`} {
+	for _, q := range []string{`DROP TABLE withdrawal_materialization_candidates`, `DROP TABLE withdrawal_admission_confirmations`, `DROP TABLE withdrawal_admission_attempts`, `DROP TABLE withdrawal_admission_candidates`, `DROP TRIGGER evidence_intent_reserve_operation ON evidence_intents`, `DROP TRIGGER evidence_intent_identity_immutable ON evidence_intents`, `DROP TABLE evidence_operation_namespace`, `DELETE FROM schema_migrations WHERE version IN (27,28,29,30)`} {
 		if _, err := r.db.DB.ExecContext(ctx, q); err != nil {
 			t.Fatal(err)
 		}
