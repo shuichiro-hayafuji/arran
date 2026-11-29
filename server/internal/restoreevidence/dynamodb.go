@@ -48,7 +48,7 @@ func (s DynamoStore) ReadHead(ctx context.Context) (Head, error) {
 	key, k := out.Item["pk"].(*types.AttributeValueMemberS)
 	generation, g := out.Item["generation"].(*types.AttributeValueMemberN)
 	digest, d := out.Item["digest"].(*types.AttributeValueMemberS)
-	if !k || !g || !d || key.Value != s.headKey() {
+	if !k || !g || !d || key == nil || generation == nil || digest == nil || key.Value != s.headKey() {
 		return Head{}, ErrUnknown
 	}
 	n, err := strconv.ParseUint(generation.Value, 10, 64)
