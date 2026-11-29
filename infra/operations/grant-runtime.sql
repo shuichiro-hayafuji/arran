@@ -9,6 +9,20 @@ GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO arran_runtime;
 REVOKE INSERT, DELETE ON public.users FROM arran_runtime;
 REVOKE INSERT, UPDATE, DELETE ON public.schema_migrations FROM arran_runtime;
 GRANT SELECT ON public.schema_migrations TO arran_runtime;
+-- Old binaries cannot grant without the generation-aware function. Withdrawal
+-- and pending cleanup remain available through the narrow functions/columns.
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.ai_user_consents') AND attname='consent_generation' AND NOT attisdropped) THEN
+    IF to_regprocedure('public.ai_consent_grant_generation(bigint,text,bigint)') IS NULL OR to_regprocedure('public.ai_consent_begin_withdrawal(bigint)') IS NULL OR to_regprocedure('public.ai_consent_finish_withdrawal(bigint)') IS NULL THEN
+      RAISE EXCEPTION 'consent generation functions are incomplete';
+    END IF;
+    -- A restore uses pg_restore --no-acl, which otherwise reinstates the
+    -- default PUBLIC EXECUTE privilege on SECURITY DEFINER functions.
+    REVOKE EXECUTE ON FUNCTION public.ai_consent_grant_generation(BIGINT,TEXT,BIGINT), public.ai_consent_begin_withdrawal(BIGINT), public.ai_consent_finish_withdrawal(BIGINT) FROM PUBLIC;
+    REVOKE INSERT, UPDATE, DELETE ON public.ai_user_consents FROM arran_runtime;
+    GRANT EXECUTE ON FUNCTION public.ai_consent_grant_generation(BIGINT,TEXT,BIGINT), public.ai_consent_begin_withdrawal(BIGINT), public.ai_consent_finish_withdrawal(BIGINT) TO arran_runtime;
+  END IF;
+END $$;
 -- Policy text and its history are installed only by a privileged operator.
 REVOKE INSERT, UPDATE, DELETE ON public.ai_consent_policy, public.ai_consent_policy_versions FROM arran_runtime;
 REVOKE INSERT, DELETE ON public.ai_consent_policy_lock FROM arran_runtime;

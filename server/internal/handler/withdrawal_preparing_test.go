@@ -21,7 +21,7 @@ func TestWithdrawalPreparingHTTPIsUnconfirmed(t *testing.T) {
 
 	h := NewWithConsent(nil, &consentFake{err: identity.ErrWithdrawalPreparing})
 	w = httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/ai-consent", strings.NewReader(`{"version":"v1"}`)))
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/ai-consent", strings.NewReader(`{"version":"v1","generation":0}`)))
 	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"error":"withdrawal_preparation_unconfirmed"`) || strings.Contains(w.Body.String(), `"status":"granted"`) {
 		t.Fatalf("consent: %d %s", w.Code, w.Body.String())
 	}

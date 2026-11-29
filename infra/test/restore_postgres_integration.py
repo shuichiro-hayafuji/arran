@@ -63,9 +63,9 @@ class RestorePostgresIntegration(unittest.TestCase):
             path=bin_dir/name;path.write_text(content);path.chmod(0o755)
         self.env=dict(os.environ, TEST_ROOT=str(self.root), REAL_DOCKER=self.docker,
                       PATH=str(bin_dir)+":"+os.environ["PATH"])
-        self.psql("postgres", "postgres", "CREATE ROLE arran_migrator LOGIN; CREATE ROLE arran_runtime LOGIN;")
+        self.psql("postgres", "postgres", "CREATE ROLE arran_migrator LOGIN; CREATE ROLE arran_runtime LOGIN; CREATE ROLE restore_unrelated LOGIN;")
         self.psql("postgres", "postgres", "CREATE DATABASE arran_restore_source OWNER arran_migrator")
-        self.psql("postgres", "arran_restore_source", """CREATE FUNCTION restore_delay(bigint) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN RETURN TRUE; END $$; CREATE TABLE users(id bigint CHECK(restore_delay(id))); INSERT INTO users SELECT generate_series(1,500); CREATE OR REPLACE FUNCTION restore_delay(bigint) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.01); RETURN TRUE; END $$; CREATE TABLE schema_migrations(version bigint,applied_at timestamptz); INSERT INTO schema_migrations VALUES(1,clock_timestamp()); CREATE TABLE ai_consent_policy(id int); CREATE TABLE ai_consent_policy_versions(id int); CREATE TABLE ai_consent_policy_lock(id int);""")
+        self.psql("postgres", "arran_restore_source", """CREATE FUNCTION restore_delay(bigint) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN RETURN TRUE; END $$; CREATE TABLE users(id bigint CHECK(restore_delay(id))); INSERT INTO users SELECT generate_series(1,500); CREATE OR REPLACE FUNCTION restore_delay(bigint) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.01); RETURN TRUE; END $$; CREATE TABLE schema_migrations(version bigint,applied_at timestamptz); INSERT INTO schema_migrations VALUES(1,clock_timestamp()); CREATE TABLE ai_consent_policy(id int); CREATE TABLE ai_consent_policy_versions(id int); CREATE TABLE ai_consent_policy_lock(id int); CREATE TABLE ai_user_consents(withdrawal_pending boolean,updated_at timestamptz,consent_generation bigint); CREATE FUNCTION ai_consent_grant_generation(bigint,text,bigint) RETURNS boolean LANGUAGE sql SECURITY DEFINER AS $$ SELECT true $$; CREATE FUNCTION ai_consent_begin_withdrawal(bigint) RETURNS void LANGUAGE sql SECURITY DEFINER AS $$ SELECT pg_sleep(0) $$; CREATE FUNCTION ai_consent_finish_withdrawal(bigint) RETURNS boolean LANGUAGE sql SECURITY DEFINER AS $$ SELECT true $$; REVOKE EXECUTE ON FUNCTION ai_consent_grant_generation(bigint,text,bigint), ai_consent_begin_withdrawal(bigint), ai_consent_finish_withdrawal(bigint) FROM PUBLIC;""")
         backup=self.root/"backup";backup.mkdir()
         dump=subprocess.check_output([self.docker,"exec",CONTAINER,"pg_dump","-U","postgres","-Fc","arran_restore_source"])
         (backup/"database.dump").write_bytes(dump)
@@ -119,6 +119,10 @@ class RestorePostgresIntegration(unittest.TestCase):
         stdout,stderr=proc.communicate(timeout=30);self.assertEqual(proc.returncode,0,stdout+stderr)
         self.runtime_denied("arran_restore_safe")
         self.psql("arran_migrator","arran_restore_safe","SELECT version FROM schema_migrations")
+        # --no-acl resets function privileges to the PostgreSQL defaults. The
+        # post-restore grant script must remove PUBLIC's default EXECUTE.
+        privileges = self.psql("arran_migrator", "arran_restore_safe", "SELECT has_function_privilege('restore_unrelated','ai_consent_grant_generation(bigint,text,bigint)','EXECUTE'), has_function_privilege('restore_unrelated','ai_consent_begin_withdrawal(bigint)','EXECUTE'), has_function_privilege('arran_runtime','ai_consent_grant_generation(bigint,text,bigint)','EXECUTE'), has_function_privilege('arran_runtime','ai_consent_begin_withdrawal(bigint)','EXECUTE'), has_function_privilege('restore_unrelated','ai_consent_finish_withdrawal(bigint)','EXECUTE'), has_function_privilege('arran_runtime','ai_consent_finish_withdrawal(bigint)','EXECUTE')")
+        self.assertEqual([value.strip() for value in privileges.splitlines()[2].split("|")], ["f", "f", "t", "t", "f", "t"])
 
         # An inherited owner role makes runtime effectively privileged: guard
         # must abort before enabling connections or running pg_restore.

@@ -13,11 +13,13 @@ class AiConsentStatus {
     required this.description,
     required this.granted,
     required this.pending,
+    required this.consentGeneration,
   });
   final String version;
   final String description;
   final bool granted;
   final bool pending;
+  final int consentGeneration;
 }
 
 class AiConsentRepository {
@@ -37,7 +39,9 @@ class AiConsentRepository {
         description is! String ||
         description.trim().isEmpty ||
         data['granted'] is! bool ||
-        data['withdrawal_pending'] is! bool) {
+        data['withdrawal_pending'] is! bool ||
+        data['generation'] is! int ||
+        (data['generation'] as int) < 0) {
       throw const FormatException('同意の説明を取得できません。');
     }
     return AiConsentStatus(
@@ -45,13 +49,18 @@ class AiConsentRepository {
       description: description,
       granted: data['granted'] as bool,
       pending: data['withdrawal_pending'] as bool,
+      consentGeneration: data['generation'] as int,
     );
   }
 
-  Future<void> grant(String version, {required int generation}) async {
+  Future<void> grant(
+    String version, {
+    required int generation,
+    required int consentGeneration,
+  }) async {
     final response = await _client.put(
       '/ai-consent',
-      data: {'version': version},
+      data: {'version': version, 'generation': consentGeneration},
       options: Options(extra: {expectedSessionGenerationKey: generation}),
     );
     if (response.statusCode != 200 ||

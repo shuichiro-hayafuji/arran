@@ -162,7 +162,7 @@ func TestOpenAIAccountingInRuntimeApp(t *testing.T) {
 	if login.Code != 200 || json.Unmarshal(login.Body.Bytes(), &logged) != nil || logged.AccessToken == "" {
 		t.Fatalf("login: %d %s", login.Code, login.Body.String())
 	}
-	consent := request("PUT", "/ai-consent", `{"version":"fixture-v1"}`, logged.AccessToken)
+	consent := request("PUT", "/ai-consent", `{"version":"fixture-v1","generation":0}`, logged.AccessToken)
 	if consent.Code != 200 {
 		t.Fatalf("consent: %d %s", consent.Code, consent.Body.String())
 	}

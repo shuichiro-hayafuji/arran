@@ -28,12 +28,17 @@ func (h *handler) grantAIConsent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		Version string `json:"version"`
+		Version    string `json:"version"`
+		Generation *int64 `json:"generation"`
 	}
 	if !decodeJSON(w, r, &request) {
 		return
 	}
-	if err := h.consent.Grant(r.Context(), request.Version); err != nil {
+	if request.Generation == nil || *request.Generation < 0 {
+		writeError(w, http.StatusConflict, "consent_not_granted", "説明を読み直してからお試しください。")
+		return
+	}
+	if err := h.consent.Grant(r.Context(), request.Version, *request.Generation); err != nil {
 		if application.IsWithdrawalPreparing(err) {
 			writeError(w, http.StatusServiceUnavailable, "withdrawal_preparation_unconfirmed", "退会申し込みの状況を確認できないため、新しく同意できません。サポートへお問い合わせください。")
 		} else if errors.Is(err, consultation.ErrWithdrawalPending) {

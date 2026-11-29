@@ -20,7 +20,7 @@ psql "$DATABASE_URL" -c '\\dt'
 | `ai_consent_policy` | 全サーバー共通の説明版と本文 | singleton。初期値NULLは未設定として同意・送信を拒否 |
 | `ai_consent_policy_versions` | 版と説明本文の対応履歴 | 版を再利用して異なる本文を示すことを拒否 |
 | `ai_consent_policy_lock` | 版変更と送信許可の排他制御 | singleton。runtimeは共有ロックを取得可能 |
-| `ai_user_consents` | 利用者別の同意と撤回保留 | `user_id`主キー、版と撤回状態 |
+| `ai_user_consents` | 利用者別の同意と撤回保留 | `user_id`主キー、版と撤回状態、撤回世代 |
 | `ai_consent_inflight` | 開始が許可された未完了の外部送信 | ランダムなID主キー、所有者FK、明示終了まで保持 |
 | `consent_external_intents` | 未接続の外部先行・同意撤回 intent | 利用者ごとに1件。固定操作と所有者を保持し、受付・同意変更を意味しない。runtime は書込み不可 |
 | `auth_sessions` | 失効可能なセッション | トークンのSHA-256、user_id、期限、資格情報スナップショット |
@@ -150,6 +150,8 @@ transactionsのeffective_date/amount/categoryとrevisionは訂正投影、legacy
 `csv_import_previews`は`user_id`・`id`を主キーとし、全明細と内部確認情報をversion付きJSONの`payload`に保存する。`expires_at`はUnix epochナノ秒のBIGINTで、所有者と期限の索引を持つ。PostgreSQLはusers FK、SQLiteは既存のテスト用owner方式を維持する。`result`はNULLが未確定、0行成功時だけJSON receiptを保持し、その際payloadを空にする。通常の成功結果は既存csv_import_batchesのcommit_key/resultを再利用してpreview行を同じtxで削除する。期限切れ未確定行は同所有者の次回preview保存時に削除する。既存明細・履歴・receiptの変更や移し替えはない。
 
 ## 外部AI送信同意の016（実装途中）
+
+migration 037 では撤回開始時と保留解除時に本人の世代を進める。同意説明の GET で表示した世代を PUT に含め、DB の世代比較付き関数で現在値と一致する場合のみ付与する。世代なしの旧 client および runtime による旧形式の直接付与は拒否する。runtime は同意行の直接 INSERT・UPDATE・DELETE を持たず、撤回開始と保留解除も専用関数を使う。解除関数は未完送信と未確認の撤回候補がないことを確認する。既存 binary との混在時は旧 binary の付与や撤回が失敗するため、新版への切替が必要である。この世代は古いバックアップからの復元や外部台帳との整合を単独では保証しない。
 
 同意の付与・送信許可・撤回の各トランザクションはDBの既定値にかかわらずREAD COMMITTEDを指定する。説明版の更新triggerもREAD COMMITTED以外のトランザクションからの変更を拒否し、固定snapshotによる撤回・送信記録の見落としを防ぐ。OpenAIへの単一同期要求でHTTP 200の `status` が `completed`、`failed`、`cancelled`、`incomplete` と明示された場合は、受信した応答上は終端と扱う。HTTP 202、`queued`、`in_progress`、status欠落、JSON不正は結果不明として記録を残す。これらの判定はプロバイダー内部での実行終了を独立に保証しない。
 

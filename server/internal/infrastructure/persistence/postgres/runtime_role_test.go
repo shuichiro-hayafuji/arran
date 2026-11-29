@@ -95,6 +95,12 @@ func TestRuntimeRoleChecksMigrationsWithoutDDL(t *testing.T) {
 	grant := strings.ReplaceAll(string(grantSQL), "SCHEMA public", "SCHEMA "+schema)
 	grant = strings.ReplaceAll(grant, "public.", schema+".")
 	grant = strings.ReplaceAll(grant, "arran_runtime", runtimeRole)
+	exec("DROP TRIGGER ai_consent_advance_generation ON " + schema + ".ai_user_consents")
+	exec("DROP FUNCTION " + schema + ".ai_consent_advance_generation()")
+	exec("DROP FUNCTION " + schema + ".ai_consent_grant_generation(BIGINT,TEXT,BIGINT)")
+	exec("DROP FUNCTION " + schema + ".ai_consent_begin_withdrawal(BIGINT)")
+	exec("DROP FUNCTION " + schema + ".ai_consent_finish_withdrawal(BIGINT)")
+	exec("ALTER TABLE " + schema + ".ai_user_consents DROP COLUMN consent_generation")
 	exec("DROP TRIGGER protect_unwitnessed_consent_send ON " + schema + ".ai_consent_inflight")
 	exec("DROP FUNCTION " + schema + ".protect_unwitnessed_consent_send()")
 	exec("DROP TRIGGER protect_unwitnessed_consent_withdrawal ON " + schema + ".ai_user_consents")
@@ -297,22 +303,53 @@ func TestRuntimeRoleChecksMigrationsWithoutDDL(t *testing.T) {
 	exec("BEGIN; SET LOCAL search_path TO " + schema + "; INSERT INTO users(id,username,password_hash) VALUES(704,'role-consent','synthetic'); COMMIT")
 	owner := identity.WithUser(ctx, 704)
 	gate := identity.AIConsentGate{Store: r, Version: "v1"}
-	if err := gate.Grant(owner, "v1"); !errors.Is(err, identity.ErrConsentRequired) {
+	if err := gate.GrantAtGeneration(owner, "v1", 0); !errors.Is(err, identity.ErrConsentRequired) {
 		t.Fatalf("unset policy: %v", err)
 	}
 	exec("BEGIN; SET LOCAL search_path TO " + schema + "; UPDATE ai_consent_policy SET version='v1', description='reviewed test description' WHERE singleton=TRUE; COMMIT")
-	if err := gate.Grant(owner, "v1"); err != nil {
+	if err := gate.GrantAtGeneration(owner, "v1", 0); err != nil {
 		t.Fatalf("runtime grant: %v", err)
 	}
 	called := false
 	if err := gate.Execute(owner, func(context.Context) error { called = true; return nil }); err != nil || !called {
 		t.Fatalf("runtime send: %v", err)
 	}
+	if _, err := r.db.ExecContext(ctx, `INSERT INTO ai_consent_inflight(id,user_id,version) VALUES('role-inflight',704,'v1')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.beginConsentWithdrawal(owner, 704); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.db.ExecContext(ctx, `UPDATE ai_user_consents SET withdrawal_pending=FALSE WHERE user_id=704`); err == nil {
+		t.Fatal("runtime may bypass pending")
+	}
+	var cleared bool
+	if err := r.db.QueryRowContext(ctx, `SELECT ai_consent_finish_withdrawal(704)`).Scan(&cleared); err != nil || cleared {
+		t.Fatalf("inflight finish: %v %v", cleared, err)
+	}
+	if _, err := r.db.ExecContext(ctx, `DELETE FROM ai_consent_inflight WHERE id='role-inflight'`); err != nil {
+		t.Fatal(err)
+	}
 	if err := gate.Withdraw(owner); err != nil {
 		t.Fatalf("runtime withdraw: %v", err)
 	}
+	if _, err := r.db.ExecContext(ctx, `DELETE FROM ai_user_consents WHERE user_id=704`); err == nil {
+		t.Fatal("runtime can erase the consent generation")
+	}
+	if _, err := r.db.ExecContext(ctx, `UPDATE ai_user_consents SET granted_version='v1' WHERE user_id=704`); err == nil {
+		t.Fatal("legacy runtime can bypass the generation check")
+	}
 	if err := gate.Execute(owner, func(context.Context) error { t.Error("withdrawn send started"); return nil }); !errors.Is(err, identity.ErrConsentRequired) {
 		t.Fatalf("withdrawn: %v", err)
+	}
+	if err := gate.Grant(owner, "v1"); err == nil {
+		t.Fatal("legacy runtime grant must fail")
+	}
+	if err := gate.GrantAtGeneration(owner, "v1", 0); !errors.Is(err, identity.ErrConsentRequired) {
+		t.Fatalf("stale grant: %v", err)
+	}
+	if err := gate.GrantAtGeneration(owner, "v1", 2); err != nil {
+		t.Fatalf("fresh grant: %v", err)
 	}
 	exec("UPDATE " + schema + ".withdrawal_requests SET requested_at='2026-11-24 14:59:59+00' WHERE user_id=703")
 	if err := r.RunWithdrawalBatch(ctx, time.Date(2026, 11, 24, 15, 0, 0, 0, time.UTC)); err != nil {

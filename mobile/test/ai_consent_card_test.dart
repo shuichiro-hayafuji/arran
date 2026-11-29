@@ -24,11 +24,16 @@ class FakeConsentRepository implements AiConsentRepository {
       description: '表示された説明',
       granted: granted,
       pending: false,
+      consentGeneration: 0,
     );
   }
 
   @override
-  Future<void> grant(String version, {required int generation}) async {
+  Future<void> grant(
+    String version, {
+    required int generation,
+    required int consentGeneration,
+  }) async {
     if (unknownConflict)
       throw const ApiException('untrusted', statusCode: 409, code: 'unknown');
     if (rejectGrantForWithdrawal) {

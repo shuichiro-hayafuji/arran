@@ -639,7 +639,11 @@ void main() {
     );
     final repository = AiConsentRepository(ApiClient(dio));
     final generation = session.generation;
-    final pending = repository.grant('v1', generation: generation);
+    final pending = repository.grant(
+      'v1',
+      generation: generation,
+      consentGeneration: 0,
+    );
     final rejected = expectLater(pending, throwsA(isA<ApiException>()));
     await started.future;
     await login(session, 'token-b');

@@ -27,7 +27,7 @@ type handler struct {
 
 type ConsentService interface {
 	Status(context.Context) (any, error)
-	Grant(context.Context, string) error
+	Grant(context.Context, string, int64) error
 	Withdraw(context.Context) error
 }
 

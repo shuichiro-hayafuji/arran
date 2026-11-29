@@ -158,8 +158,8 @@ func (c consentExecutor) Execute(ctx context.Context, fn func(context.Context) e
 type consentService struct{ gate identity.AIConsentGate }
 
 func (c consentService) Status(ctx context.Context) (any, error) { return c.gate.Status(ctx) }
-func (c consentService) Grant(ctx context.Context, version string) error {
-	err := c.gate.Grant(ctx, version)
+func (c consentService) Grant(ctx context.Context, version string, generation int64) error {
+	err := c.gate.GrantAtGeneration(ctx, version, generation)
 	if errors.Is(err, identity.ErrWithdrawalPending) {
 		return consultation.ErrWithdrawalPending
 	}

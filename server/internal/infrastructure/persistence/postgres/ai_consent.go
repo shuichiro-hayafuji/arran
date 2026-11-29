@@ -48,10 +48,10 @@ func (r *Repository) ConsentStatus(ctx context.Context, userID int64, version st
 	var status identity.AIConsentStatus
 	err := r.db.DB.QueryRowContext(ctx, `SELECT p.version,p.description,
 		COALESCE(c.granted_version=p.version AND NOT c.withdrawal_pending,FALSE),
-		COALESCE(c.withdrawal_pending,FALSE)
+		COALESCE(c.withdrawal_pending,FALSE), COALESCE(c.consent_generation,0)
 		FROM ai_consent_policy p LEFT JOIN ai_user_consents c ON c.user_id=$1
 		WHERE p.singleton=TRUE AND p.version=$2 AND p.description IS NOT NULL`, userID, version).Scan(
-		&status.Version, &status.Description, &status.Granted, &status.WithdrawalPending)
+		&status.Version, &status.Description, &status.Granted, &status.WithdrawalPending, &status.Generation)
 	if errors.Is(err, sql.ErrNoRows) {
 		return identity.AIConsentStatus{}, identity.ErrConsentRequired
 	}
@@ -99,6 +99,39 @@ func (r *Repository) GrantConsent(ctx context.Context, userID int64, version str
 		ON CONFLICT(user_id) DO UPDATE SET granted_version=EXCLUDED.granted_version,updated_at=CURRENT_TIMESTAMP`, userID, version)
 	if err != nil {
 		return err
+	}
+	return tx.Commit()
+}
+
+// GrantConsentAtGeneration only grants the policy state displayed before this
+// request. The database function rejects stale generations after withdrawal.
+func (r *Repository) GrantConsentAtGeneration(ctx context.Context, userID int64, version string, generation int64) error {
+	if err := consentOwner(ctx, userID); err != nil {
+		return err
+	}
+	if generation < 0 {
+		return identity.ErrConsentRequired
+	}
+	tx, err := r.db.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = lockConsentPolicy(ctx, tx, version); err != nil {
+		return err
+	}
+	if err = lockConsentUser(ctx, tx, userID); err != nil {
+		return err
+	}
+	if err = lockActiveWithdrawalUser(ctx, tx, userID); err != nil {
+		return err
+	}
+	var accepted bool
+	if err = tx.QueryRowContext(ctx, `SELECT ai_consent_grant_generation($1,$2,$3)`, userID, version, generation).Scan(&accepted); err != nil {
+		return err
+	}
+	if !accepted {
+		return identity.ErrConsentRequired
 	}
 	return tx.Commit()
 }
@@ -203,8 +236,7 @@ func (r *Repository) beginConsentWithdrawal(ctx context.Context, userID int64) e
 	if err = lockConsentUser(ctx, tx, userID); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO ai_user_consents(user_id,granted_version,withdrawal_pending) VALUES($1,NULL,TRUE)
-		ON CONFLICT(user_id) DO UPDATE SET granted_version=NULL,withdrawal_pending=TRUE,updated_at=CURRENT_TIMESTAMP`, userID)
+	_, err = tx.ExecContext(ctx, `SELECT ai_consent_begin_withdrawal($1)`, userID)
 	if err != nil {
 		return err
 	}
@@ -259,12 +291,8 @@ func (r *Repository) finishConsentWithdrawal(ctx context.Context, userID int64) 
 	if !verified {
 		return false, nil
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE ai_user_consents SET withdrawal_pending=FALSE,updated_at=CURRENT_TIMESTAMP WHERE user_id=$1`, userID)
-	if err != nil {
-		return false, err
-	}
-	n, err := result.RowsAffected()
-	if err != nil || n != 1 {
+	var cleared bool
+	if err = tx.QueryRowContext(ctx, `SELECT ai_consent_finish_withdrawal($1)`, userID).Scan(&cleared); err != nil || !cleared {
 		return false, errEvidenceIntentUnknown
 	}
 	var saved bool

@@ -50,12 +50,13 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [version, description, granted, withdrawal_pending]
+                required: [version, description, granted, withdrawal_pending, generation]
                 properties:
                   version: { type: string }
                   description: { type: string }
                   granted: { type: boolean }
                   withdrawal_pending: { type: boolean }
+                  generation: { type: integer, format: int64, minimum: 0 }
         '401': { description: 認証が必要 }
         '503': { description: 説明が未設定または確認不能 }
     put:
@@ -66,9 +67,10 @@ paths:
           application/json:
             schema:
               type: object
-              required: [version]
+              required: [version, generation]
               properties:
                 version: { type: string }
+                generation: { type: integer, format: int64, minimum: 0 }
       responses:
         '200': { description: 同意を保存 }
         '401': { description: 認証が必要 }

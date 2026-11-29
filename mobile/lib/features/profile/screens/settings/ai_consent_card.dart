@@ -22,7 +22,11 @@ class _AiConsentCardState extends ConsumerState<AiConsentCard> {
     try {
       final repository = ref.read(aiConsentRepositoryProvider);
       if (grant) {
-        await repository.grant(status!.version, generation: generation);
+        await repository.grant(
+          status!.version,
+          generation: generation,
+          consentGeneration: status.consentGeneration,
+        );
       } else {
         await repository.withdraw(generation: generation);
       }
