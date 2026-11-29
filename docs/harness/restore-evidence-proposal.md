@@ -63,3 +63,5 @@ v1 と v2 の未接続 owner-fenced writer 候補は、本人別 STATE 行をイ
 外部 v3 の厳密 readback 後に DB の境界 lock・本人 lock を取得し、固定済み候補・v3 試行・親を再照合したうえで DB 確認候補の時刻と次回 JST 0 時を不変に保存する未接続処理を追加した。外部確認は DB commit と原子的ではなく、observer と lease の真正性・他 writer の排他を証明しない。確認候補は withdrawal_requests を作らず、受付・batch・復元・公開を許可しない。旧 image や直接 AWS client の制限・候補 DB の信頼が揃うまで runtime は off とする。
 
 さらに隔離検証用の未接続 materialization 候補は、外部 v3 の再読後に本人ロック下で DB 確認候補と固定試行を再照合し、申込行と不変 receipt を同一 transaction で作成する。申込時刻は v3 の論理時刻、処理可能時刻は DB materialization 時刻の次の日本時間 0 時とする。専用 batch 候補は選出時と本人ロック後に receipt と期限を検査し、旧行や不一致を処理しない。外部の確認と DB commit は原子的でなく、lease の真正性・全 writer の排他・完了および同意の外部証跡・復元時の処理可能時刻は未解決である。この候補を実受付、実 batch、復元、公開に接続せず runtime off を維持する。
+
+未接続の v3 日次処理候補は、論理無効化・全 session 失効・DB の処理時刻・本人/申込/受付確定操作と台帳 digest を含む不変の完了候補を同一 DB transaction に保存し、完了操作 ID は共通 namespace で衝突を防ぐ。DB 時刻は commit 時刻ではない。DB commit 後に外部へ完了証跡を確定する機能は未実装であり、この行だけで外部の真正性・復元・公開を許可しない。旧完了・不一致や未確定を再試行で成功扱いしない。

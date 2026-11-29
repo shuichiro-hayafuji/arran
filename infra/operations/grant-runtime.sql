@@ -32,6 +32,9 @@ DO $$ BEGIN
   IF to_regclass('public.evidence_operation_namespace') IS NOT NULL THEN
     REVOKE INSERT, UPDATE, DELETE ON public.evidence_operation_namespace FROM arran_runtime;
   END IF;
+  IF to_regclass('public.withdrawal_completion_candidates') IS NOT NULL THEN
+    REVOKE INSERT, UPDATE, DELETE ON public.withdrawal_completion_candidates FROM arran_runtime;
+  END IF;
   IF to_regclass('public.withdrawal_materialization_candidates') IS NOT NULL THEN
     REVOKE INSERT, UPDATE, DELETE ON public.withdrawal_materialization_candidates FROM arran_runtime;
   END IF;

@@ -2,7 +2,9 @@ package postgres
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"time"
 
@@ -136,7 +138,7 @@ func (r *Repository) runWithdrawalV3BatchCandidate(ctx context.Context, now time
 	jst := time.FixedZone("JST", 9*60*60)
 	d := now.In(jst)
 	cutoff := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, jst)
-	rows, err := gate.QueryContext(ctx, `SELECT w.user_id FROM withdrawal_requests w JOIN withdrawal_materialization_candidates m ON m.user_id=w.user_id WHERE w.completed_at IS NULL AND w.requested_at < $1 AND m.eligible_at <= $1 ORDER BY w.user_id`, cutoff)
+	rows, err := gate.QueryContext(ctx, `SELECT m.user_id FROM withdrawal_materialization_candidates m WHERE m.eligible_at <= $1 ORDER BY m.user_id`, cutoff)
 	if err != nil {
 		return err
 	}
@@ -187,9 +189,6 @@ func (r *Repository) completeWithdrawalV3Candidate(ctx context.Context, user int
 	if err = tx.QueryRowContext(ctx, `SELECT requested_at,completed_at FROM withdrawal_requests WHERE user_id=$1 FOR UPDATE SKIP LOCKED`, user).Scan(&requestAt, &completed); err != nil {
 		return err
 	}
-	if completed.Valid {
-		return tx.Commit()
-	}
 	var req, op, storedOwner, ledger, digest string
 	var gen int64
 	var logical, materialized, eligible time.Time
@@ -215,6 +214,18 @@ func (r *Repository) completeWithdrawalV3Candidate(ctx context.Context, user int
 	var cGen int64
 	var confirmed, cEligible time.Time
 	if err = tx.QueryRowContext(ctx, `SELECT confirmation_operation_id,generation,digest,confirmed_at,eligible_at FROM withdrawal_admission_confirmations WHERE user_id=$1 AND request_operation_id=$2`, user, req).Scan(&cOp, &cGen, &cDigest, &confirmed, &cEligible); err != nil || cOp != op || cGen != gen || cDigest != digest || confirmed.Before(logical) || confirmed.After(materialized) || !cEligible.Equal(admissionNextCutoff(confirmed)) {
+		return errEvidenceIntentUnknown
+	}
+	if completed.Valid {
+		// Old or incomplete records cannot prove this operation was completed.
+		var valid bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM withdrawal_completion_candidates c JOIN withdrawal_materialization_candidates m ON m.user_id=c.user_id JOIN evidence_operation_namespace n ON n.operation_id=c.completion_operation_id AND n.owner_user_id=c.user_id AND n.source='withdrawal_completion' AND n.request_operation_id=c.request_operation_id WHERE c.user_id=$1 AND c.owner_id=$2 AND c.request_operation_id=m.request_operation_id AND c.confirmation_operation_id=m.confirmation_operation_id AND c.ledger_id=m.ledger_id AND c.admission_generation=m.generation AND c.admission_digest=m.digest AND c.processed_at=$3 AND c.processed_at>=m.eligible_at AND NOT EXISTS (SELECT 1 FROM auth_sessions WHERE user_id=$1))`, user, owner, completed.Time).Scan(&valid)
+		if err != nil || active || !valid {
+			return errEvidenceIntentUnknown
+		}
+		return tx.Commit()
+	}
+	if !active {
 		return errEvidenceIntentUnknown
 	}
 	var child bool
@@ -261,7 +272,38 @@ func (r *Repository) completeWithdrawalV3Candidate(ctx context.Context, user int
 	if err != nil || n != sessionCount {
 		return errEvidenceIntentUnknown
 	}
-	result, err = tx.ExecContext(ctx, `UPDATE withdrawal_requests SET completed_at=clock_timestamp() WHERE user_id=$1 AND completed_at IS NULL`, user)
+	// The operation ID and processed timestamp are durable with the member
+	// change. This timestamp is not the PostgreSQL commit timestamp.
+	var completionIDBytes [16]byte
+	if _, err = rand.Read(completionIDBytes[:]); err != nil {
+		return errEvidenceIntentUnknown
+	}
+	completionID := hex.EncodeToString(completionIDBytes[:])
+	result, err = tx.ExecContext(ctx, `INSERT INTO evidence_operation_namespace(operation_id,owner_user_id,source,request_operation_id) VALUES($1,$2,'withdrawal_completion',$3)`, completionID, user, req)
+	if err != nil {
+		return errEvidenceIntentUnknown
+	}
+	n, err = result.RowsAffected()
+	if err != nil || n != 1 {
+		return errEvidenceIntentUnknown
+	}
+	var namespaceOK bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM evidence_operation_namespace WHERE operation_id=$1 AND owner_user_id=$2 AND source='withdrawal_completion' AND request_operation_id=$3)`, completionID, user, req).Scan(&namespaceOK); err != nil || !namespaceOK {
+		return errEvidenceIntentUnknown
+	}
+	var processedAt time.Time
+	if err = tx.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&processedAt); err != nil || processedAt.Before(eligible) {
+		return errEvidenceIntentUnknown
+	}
+	result, err = tx.ExecContext(ctx, `INSERT INTO withdrawal_completion_candidates(user_id,request_operation_id,confirmation_operation_id,completion_operation_id,owner_id,ledger_id,admission_generation,admission_digest,processed_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, user, req, op, completionID, owner, ledger, gen, digest, processedAt)
+	if err != nil {
+		return errEvidenceIntentUnknown
+	}
+	n, err = result.RowsAffected()
+	if err != nil || n != 1 {
+		return errEvidenceIntentUnknown
+	}
+	result, err = tx.ExecContext(ctx, `UPDATE withdrawal_requests SET completed_at=$2 WHERE user_id=$1 AND completed_at IS NULL`, user, processedAt)
 	if err != nil {
 		return err
 	}
@@ -272,7 +314,11 @@ func (r *Repository) completeWithdrawalV3Candidate(ctx context.Context, user int
 	var remaining int64
 	var finalActive bool
 	var finalCompleted sql.NullTime
-	if err = tx.QueryRowContext(ctx, `SELECT u.is_active,w.completed_at,(SELECT count(*) FROM auth_sessions s WHERE s.user_id=u.id) FROM users u JOIN withdrawal_requests w ON w.user_id=u.id WHERE u.id=$1`, user).Scan(&finalActive, &finalCompleted, &remaining); err != nil || finalActive || !finalCompleted.Valid || finalCompleted.Time.Before(eligible) || remaining != 0 {
+	if err = tx.QueryRowContext(ctx, `SELECT u.is_active,w.completed_at,(SELECT count(*) FROM auth_sessions s WHERE s.user_id=u.id) FROM users u JOIN withdrawal_requests w ON w.user_id=u.id WHERE u.id=$1`, user).Scan(&finalActive, &finalCompleted, &remaining); err != nil || finalActive || !finalCompleted.Valid || !finalCompleted.Time.Equal(processedAt) || remaining != 0 {
+		return errEvidenceIntentUnknown
+	}
+	var receiptOK bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM withdrawal_completion_candidates WHERE user_id=$1 AND request_operation_id=$2 AND confirmation_operation_id=$3 AND completion_operation_id=$4 AND owner_id=$5 AND ledger_id=$6 AND admission_generation=$7 AND admission_digest=$8 AND processed_at=$9)`, user, req, op, completionID, owner, ledger, gen, digest, processedAt).Scan(&receiptOK); err != nil || !receiptOK {
 		return errEvidenceIntentUnknown
 	}
 	return tx.Commit()

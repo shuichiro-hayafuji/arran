@@ -207,7 +207,7 @@ func TestWithdrawalMaterializationCandidateAndBatch(t *testing.T) {
 	if _, err = r.db.DB.ExecContext(base, `ALTER TABLE withdrawal_admission_confirmations ENABLE TRIGGER withdrawal_admission_confirmations_immutable`); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ table, action string }{{"users", "UPDATE"}, {"auth_sessions", "DELETE"}, {"withdrawal_requests", "UPDATE"}} {
+	for _, tc := range []struct{ table, action string }{{"users", "UPDATE"}, {"auth_sessions", "DELETE"}, {"withdrawal_requests", "UPDATE"}, {"withdrawal_completion_candidates", "INSERT"}} {
 		if _, err = r.db.DB.ExecContext(base, `CREATE FUNCTION suppress_batch_change() RETURNS trigger AS $$ BEGIN RETURN NULL; END $$ LANGUAGE plpgsql`); err != nil {
 			t.Fatal(err)
 		}
@@ -225,8 +225,25 @@ func TestWithdrawalMaterializationCandidateAndBatch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err = r.runWithdrawalV3BatchCandidate(base, cutoff); err != nil {
+	if _, err = r.db.DB.ExecContext(base, `CREATE FUNCTION alter_completion_namespace() RETURNS trigger AS $$ BEGIN IF NEW.source='withdrawal_completion' THEN NEW.request_operation_id=repeat('e',32); END IF; RETURN NEW; END $$ LANGUAGE plpgsql; CREATE TRIGGER alter_completion_namespace BEFORE INSERT ON evidence_operation_namespace FOR EACH ROW EXECUTE FUNCTION alter_completion_namespace()`); err != nil {
 		t.Fatal(err)
+	}
+	if err = r.completeWithdrawalV3Candidate(base, 701, cutoff); err == nil {
+		t.Fatal("modified namespace accepted")
+	}
+	if err = r.db.DB.QueryRowContext(base, `SELECT u.is_active,w.completed_at IS NOT NULL,(SELECT count(*) FROM auth_sessions WHERE user_id=701) FROM users u JOIN withdrawal_requests w ON w.user_id=u.id WHERE u.id=701`).Scan(&active, &completed, &count); err != nil || !active || completed || count != 1 {
+		t.Fatal("modified namespace did not rollback", err)
+	}
+	if _, err = r.db.DB.ExecContext(base, `DROP TRIGGER alter_completion_namespace ON evidence_operation_namespace; DROP FUNCTION alter_completion_namespace()`); err != nil {
+		t.Fatal(err)
+	}
+	concurrent := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { concurrent <- r.completeWithdrawalV3Candidate(base, 701, cutoff) }()
+	}
+	firstErr, secondErr := <-concurrent, <-concurrent
+	if firstErr != nil && secondErr != nil {
+		t.Fatalf("neither concurrent completion succeeded: %v %v", firstErr, secondErr)
 	}
 	if err = r.db.DB.QueryRowContext(base, `SELECT is_active FROM users WHERE id=701`).Scan(&active); err != nil || active {
 		t.Fatal("did not deactivate")
@@ -238,7 +255,58 @@ func TestWithdrawalMaterializationCandidateAndBatch(t *testing.T) {
 	if err = r.db.DB.QueryRowContext(base, `SELECT completed_at FROM withdrawal_requests WHERE user_id=701`).Scan(&completedAt); err != nil || completedAt.Before(cutoff) {
 		t.Fatal("completed before eligibility", err)
 	}
-	if err = r.runWithdrawalV3BatchCandidate(base, cutoff); err != nil {
+	var receiptCount int
+	var materializationCount int
+	if err = r.db.DB.QueryRowContext(base, `SELECT count(*) FROM withdrawal_completion_candidates c JOIN evidence_operation_namespace n ON n.operation_id=c.completion_operation_id WHERE c.user_id=701 AND c.request_operation_id=$1 AND c.confirmation_operation_id=$2 AND c.processed_at=$3 AND n.source='withdrawal_completion'`, op, confirmation, completedAt).Scan(&receiptCount); err != nil || receiptCount != 1 {
+		t.Fatal("missing or inconsistent completion evidence", err)
+	}
+	if err = r.completeWithdrawalV3Candidate(base, 701, cutoff); err != nil {
+		t.Fatal("completion retry", err)
+	}
+	// A partial restore may lose the request while retaining both receipts.
+	if _, err = r.db.DB.ExecContext(base, `DELETE FROM withdrawal_requests WHERE user_id=701`); err != nil {
 		t.Fatal(err)
+	}
+	if err = r.runWithdrawalV3BatchCandidate(base, cutoff); err == nil {
+		t.Fatal("batch ignored missing request")
+	}
+	if err = r.db.DB.QueryRowContext(base, `SELECT u.is_active,(SELECT count(*) FROM auth_sessions WHERE user_id=701),(SELECT count(*) FROM withdrawal_materialization_candidates WHERE user_id=701),(SELECT count(*) FROM withdrawal_completion_candidates WHERE user_id=701) FROM users u WHERE id=701`).Scan(&active, &count, &materializationCount, &receiptCount); err != nil || active || count != 0 || materializationCount != 1 || receiptCount != 1 {
+		t.Fatal("missing request altered completion", err)
+	}
+	if _, err = r.db.DB.ExecContext(base, `INSERT INTO withdrawal_requests(user_id,requested_at,completed_at) VALUES(701,$1,$2)`, prior, completedAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(base, `INSERT INTO evidence_operation_namespace(operation_id,owner_user_id,source,request_operation_id) VALUES(repeat('e',32),701,'withdrawal_completion',$1)`, op); err == nil {
+		t.Fatal("second completion operation accepted")
+	}
+	if _, err = r.db.DB.ExecContext(base, `UPDATE withdrawal_requests SET requested_at=requested_at + interval '1 second' WHERE user_id=701`); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.runWithdrawalV3BatchCandidate(base, cutoff); err == nil {
+		t.Fatal("changed request time accepted")
+	}
+	if _, err = r.db.DB.ExecContext(base, `UPDATE withdrawal_requests SET requested_at=requested_at - interval '1 second' WHERE user_id=701; ALTER TABLE withdrawal_admission_confirmations DISABLE TRIGGER withdrawal_admission_confirmations_immutable; UPDATE withdrawal_admission_confirmations SET confirmed_at=logical_at-interval '1 second' FROM withdrawal_admission_candidates c WHERE withdrawal_admission_confirmations.user_id=c.user_id AND withdrawal_admission_confirmations.user_id=701; ALTER TABLE withdrawal_admission_confirmations ENABLE TRIGGER withdrawal_admission_confirmations_immutable`); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.runWithdrawalV3BatchCandidate(base, cutoff); err == nil {
+		t.Fatal("reversed confirmation time accepted")
+	}
+	if _, err = r.db.DB.ExecContext(base, `ALTER TABLE withdrawal_admission_confirmations DISABLE TRIGGER withdrawal_admission_confirmations_immutable`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(base, `UPDATE withdrawal_admission_confirmations SET confirmed_at=$1 WHERE user_id=701`, prior.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(base, `ALTER TABLE withdrawal_admission_confirmations ENABLE TRIGGER withdrawal_admission_confirmations_immutable`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(base, `ALTER TABLE withdrawal_completion_candidates DISABLE TRIGGER withdrawal_completion_candidates_immutable; DELETE FROM withdrawal_completion_candidates WHERE user_id=701; ALTER TABLE withdrawal_completion_candidates ENABLE TRIGGER withdrawal_completion_candidates_immutable`); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.completeWithdrawalV3Candidate(base, 701, cutoff); err == nil {
+		t.Fatal("missing completion receipt accepted")
+	}
+	if err = r.runWithdrawalV3BatchCandidate(base, cutoff); err == nil {
+		t.Fatal("batch ignored missing completion receipt")
 	}
 }
