@@ -451,12 +451,23 @@ func TestAdmissionV3JournalBridgeFake(t *testing.T) {
 	if _, err = r.db.DB.ExecContext(ctx, `ALTER TABLE withdrawal_admission_candidates ENABLE TRIGGER withdrawal_admission_candidates_immutable`); err != nil {
 		t.Fatal(err)
 	}
+	acquisitions := 0
+	writer := evidenceWriterCandidate{repo: r, acquire: func(_ context.Context, got string) (evidenceWriterSession, error) {
+		acquisitions++
+		if got != ledger {
+			t.Fatal("wrong ledger")
+		}
+		return s, nil
+	}}
+	if writer.reconcile(identity.WithUser(context.Background(), 702), "withdrawal_admission", request) == nil || acquisitions != 0 {
+		t.Fatal("another owner reached admission authority")
+	}
 	db.loseAppend = true
-	if err = evidenceflow.ReconcileAdmission(ctx, r.AdmissionJournal(), s, owner, request); err == nil || db.writes != 2 {
+	if err = writer.reconcile(ctx, "withdrawal_admission", request); err == nil || db.writes != 2 {
 		t.Fatalf("lost response should remain unknown %v %d", err, db.writes)
 	}
 	r.db.DB.SetMaxIdleConns(0)
-	if err = evidenceflow.ReconcileAdmission(ctx, r.AdmissionJournal(), s, owner, request); err != nil || db.writes != 2 {
+	if err = writer.reconcile(ctx, "withdrawal_admission", request); err != nil || db.writes != 2 {
 		t.Fatalf("retry failed/duplicated %v %d", err, db.writes)
 	}
 	var count int
@@ -490,11 +501,15 @@ func TestAdmissionV3JournalBridgeFake(t *testing.T) {
 	if err = r.completeWithdrawalV3Candidate(ctx, 701, admissionNextCutoff(prior)); err != nil {
 		t.Fatal(err)
 	}
+	priorAcquisitions := acquisitions
+	if writer.reconcile(identity.WithUser(context.Background(), 702), "withdrawal_completion", request) == nil || acquisitions != priorAcquisitions {
+		t.Fatal("another owner reached completion authority")
+	}
 	db.loseAppend = true
-	if err = evidenceflow.ReconcileCompletion(ctx, r.CompletionJournal(), s, owner, request); err == nil || db.writes != 3 {
+	if err = writer.reconcile(ctx, "withdrawal_completion", request); err == nil || db.writes != 3 {
 		t.Fatalf("lost completion %v writes=%d", err, db.writes)
 	}
-	if err = evidenceflow.ReconcileCompletion(ctx, r.CompletionJournal(), s, owner, request); err != nil || db.writes != 3 {
+	if err = writer.reconcile(ctx, "withdrawal_completion", request); err != nil || db.writes != 3 {
 		t.Fatalf("completion retry %v writes=%d", err, db.writes)
 	}
 }
