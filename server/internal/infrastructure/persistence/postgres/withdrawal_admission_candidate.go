@@ -74,6 +74,10 @@ func (r *Repository) reserveWithdrawalAdmissionCandidate(ctx context.Context, p 
 	var oldOwner, oldLedger, oldConfirmation, oldDigest string
 	var oldGeneration int64
 	var logical time.Time
+	preparedAt, err := time.Parse(time.RFC3339Nano, p.RequestedAt)
+	if err != nil {
+		return time.Time{}, errEvidenceIntentUnknown
+	}
 	err = tx.QueryRowContext(ctx, `SELECT owner_id,ledger_id,confirmation_operation_id,attempt_generation,attempt_digest,logical_at FROM withdrawal_admission_candidates WHERE user_id=$1 AND request_operation_id=$2`, user, p.OperationID).Scan(&oldOwner, &oldLedger, &oldConfirmation, &oldGeneration, &oldDigest, &logical)
 	if err == sql.ErrNoRows {
 		var accepted bool
@@ -88,6 +92,9 @@ func (r *Repository) reserveWithdrawalAdmissionCandidate(ctx context.Context, p 
 			return time.Time{}, errEvidenceIntentUnknown
 		}
 		if err = tx.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&logical); err != nil {
+			return time.Time{}, errEvidenceIntentUnknown
+		}
+		if logical.Before(preparedAt) {
 			return time.Time{}, errEvidenceIntentUnknown
 		}
 		result, err := tx.ExecContext(ctx, `INSERT INTO withdrawal_admission_candidates(user_id,request_operation_id,confirmation_operation_id,owner_id,ledger_id,attempt_generation,attempt_digest,logical_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, user, p.OperationID, confirmationID, p.OwnerID, p.LedgerID, int64(attempt.Generation), attempt.Digest, logical)
@@ -105,7 +112,7 @@ func (r *Repository) reserveWithdrawalAdmissionCandidate(ctx context.Context, p 
 	} else if err != nil {
 		return time.Time{}, errEvidenceIntentUnknown
 	}
-	if oldOwner != p.OwnerID || oldLedger != p.LedgerID || oldConfirmation != confirmationID || oldGeneration != int64(attempt.Generation) || oldDigest != attempt.Digest || logical.IsZero() {
+	if oldOwner != p.OwnerID || oldLedger != p.LedgerID || oldConfirmation != confirmationID || oldGeneration != int64(attempt.Generation) || oldDigest != attempt.Digest || logical.IsZero() || logical.Before(preparedAt) {
 		return time.Time{}, errEvidenceIntentUnknown
 	}
 	if tx.Commit() != nil {

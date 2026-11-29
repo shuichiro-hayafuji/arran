@@ -87,3 +87,24 @@ func (s DynamoStore) ConfirmAdmissionV3(ctx context.Context, e AdmissionV3, pare
 	}
 	return nil
 }
+
+// LookupAdmissionV3 treats only a successful strong empty read as absent.
+// A present operation must match the fixed attempt and every marker.
+func (s DynamoStore) LookupAdmissionV3(ctx context.Context, expected AdmissionV3, attempt *AdmissionV3, parent WithdrawalV2) (bool, bool, error) {
+	logical, timeErr := time.Parse(time.RFC3339Nano, expected.LogicalAt)
+	prepared, preparedErr := time.Parse(time.RFC3339Nano, parent.RequestedAt)
+	if !s.valid() || expected.Version != 3 || expected.Generation != 0 || expected.Previous != "" || expected.Digest != "" || expected.LedgerID != s.LedgerID || !validID(expected.OwnerID) || !validID(expected.OperationID) || !validWithdrawalV2(parent) || parent.Kind != "withdrawal_requested" || parent.LedgerID != expected.LedgerID || parent.OwnerID != expected.OwnerID || parent.OperationID != expected.PreparationOperationID || parent.Generation != expected.PreparationGeneration || parent.Digest != expected.PreparationDigest || timeErr != nil || preparedErr != nil || logical.IsZero() || logical.Location() != time.UTC || logical.Format(time.RFC3339Nano) != expected.LogicalAt || logical.Nanosecond()%1000 != 0 || logical.Before(prepared) {
+		return false, false, ErrUnknown
+	}
+	out, err := s.Client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &s.Table, Key: pk("OP#" + s.LedgerID + "#" + expected.OperationID), ConsistentRead: boolptr(true)})
+	if err != nil || out == nil {
+		return false, false, ErrUnknown
+	}
+	if len(out.Item) == 0 {
+		return true, false, nil
+	}
+	if attempt == nil || attempt.LedgerID != expected.LedgerID || attempt.OwnerID != expected.OwnerID || attempt.OperationID != expected.OperationID || attempt.PreparationOperationID != expected.PreparationOperationID || attempt.PreparationGeneration != expected.PreparationGeneration || attempt.PreparationDigest != expected.PreparationDigest || attempt.LogicalAt != expected.LogicalAt || s.ConfirmAdmissionV3(ctx, *attempt, parent) != nil {
+		return false, false, ErrUnknown
+	}
+	return false, true, nil
+}

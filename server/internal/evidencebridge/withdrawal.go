@@ -71,3 +71,28 @@ func (s *WithdrawalSession) AppendWithdrawal(ctx context.Context, head restoreev
 	}
 	return s.store.AppendWithdrawalV2OwnerFenced(ctx, head, event)
 }
+
+// Admission methods use the same held lease as the v2 preparation. They do
+// not prove external authority or grant permission to release that lease.
+func (s *WithdrawalSession) LookupAdmission(ctx context.Context, e restoreevidence.AdmissionV3, attempt *restoreevidence.AdmissionV3, parent restoreevidence.WithdrawalV2) (evidenceflow.Lookup, error) {
+	if s.Valid(ctx) != nil {
+		return evidenceflow.Unknown, evidenceflow.ErrUnconfirmed
+	}
+	absent, found, err := s.store.LookupAdmissionV3(ctx, e, attempt, parent)
+	if err != nil {
+		return evidenceflow.Unknown, evidenceflow.ErrUnconfirmed
+	}
+	if absent {
+		return evidenceflow.Absent, nil
+	}
+	if found {
+		return evidenceflow.Found, nil
+	}
+	return evidenceflow.Unknown, evidenceflow.ErrUnconfirmed
+}
+func (s *WithdrawalSession) AppendAdmission(ctx context.Context, h restoreevidence.Head, parent restoreevidence.WithdrawalV2, e restoreevidence.AdmissionV3) error {
+	if s.Valid(ctx) != nil {
+		return evidenceflow.ErrUnconfirmed
+	}
+	return s.store.AppendAdmissionV3(ctx, h, parent, e)
+}

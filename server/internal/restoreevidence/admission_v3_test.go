@@ -24,7 +24,7 @@ func TestAdmissionV3AtomicReadback(t *testing.T) {
 		"WITHDRAW#" + ledger + "#" + owner:       {"pk": stringValue("WITHDRAW#" + ledger + "#" + owner), "operation_id": stringValue(parent.OperationID), "requested_at": stringValue(parent.RequestedAt)},
 		key("FENCED"):                            {"pk": stringValue(key("FENCED")), "owner_id": stringValue(owner), "kind": stringValue(parent.Kind), "generation": numberValue(1), "digest": stringValue(parent.Digest), "format_version": numberValue(2)},
 	}
-	calls := 0
+	calls, reads := 0, 0
 	str := func(m map[string]types.AttributeValue, k string) string {
 		if x, ok := m[k].(*types.AttributeValueMemberS); ok && x != nil {
 			return x.Value
@@ -35,6 +35,7 @@ func TestAdmissionV3AtomicReadback(t *testing.T) {
 	rows["STATE#"+ledger+"#"+owner] = map[string]types.AttributeValue{"initialized": numberValue(1), "withdrawal": numberValue(1), "pending": numberValue(0), "consent_version": stringValue("v1")}
 	lost, mutate := false, false
 	fake := fakeDynamo{get: func(in *dynamodb.GetItemInput) (*dynamodb.GetItemOutput, error) {
+		reads++
 		if in.ConsistentRead == nil || !*in.ConsistentRead {
 			t.Fatal("not strongly consistent")
 		}
@@ -155,6 +156,11 @@ func TestAdmissionV3AtomicReadback(t *testing.T) {
 	}}
 	s := DynamoStore{Client: fake, Table: "table", LedgerID: ledger}
 	head := Head{LedgerID: ledger, Generation: 1, Digest: parent.Digest}
+	expected := e
+	expected.Version, expected.Generation, expected.Previous, expected.Digest = 4, 0, "", ""
+	if _, _, err := s.LookupAdmissionV3(context.Background(), expected, nil, parent); err == nil || reads != 0 {
+		t.Fatal("unknown expected version reached storage")
+	}
 	mutate = true
 	if err := s.AppendAdmissionV3(context.Background(), head, parent, e); err == nil {
 		t.Fatal("changed marker accepted")

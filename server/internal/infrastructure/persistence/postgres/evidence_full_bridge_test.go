@@ -89,26 +89,54 @@ func (d *bridgeDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWr
 		if it.ConditionCheck != nil {
 			k := sattr(it.ConditionCheck.Key["pk"])
 			row := d.rows[k]
-			if row == nil || it.ConditionCheck.ConditionExpression == nil {
+			if it.ConditionCheck.ConditionExpression == nil {
 				return nil, errors.New("missing condition row")
 			}
 			v := it.ConditionCheck.ExpressionAttributeValues
 			switch *it.ConditionCheck.ConditionExpression {
+			case "attribute_not_exists(pk)":
+				if row != nil {
+					return nil, errors.New("unexpected row")
+				}
+			case "#init = :one AND #withdrawal = :one AND #pending = :zero AND attribute_type(#consent, :stringType)":
+				if row == nil || row["initialized"].(*types.AttributeValueMemberN).Value != "1" || row["withdrawal"].(*types.AttributeValueMemberN).Value != "1" || row["pending"].(*types.AttributeValueMemberN).Value != "0" {
+					return nil, errors.New("owner state mismatch")
+				}
+				if _, ok := row["consent_version"].(*types.AttributeValueMemberS); !ok {
+					return nil, errors.New("consent type")
+				}
+			case "operation_id = :operation AND requested_at = :requested":
+				if row == nil || sattr(row["operation_id"]) != sattr(v[":operation"]) || sattr(row["requested_at"]) != sattr(v[":requested"]) {
+					return nil, errors.New("request marker mismatch")
+				}
+			case "owner_id = :owner AND #kind = :kind AND #generation = :generation AND digest = :digest AND format_version = :version AND requested_at = :requested AND request_operation_id = :empty", "owner_id = :owner AND #kind = :kind AND #generation = :generation AND digest = :digest AND format_version = :version AND ledger_id = :ledger AND operation_id = :operation AND requested_at = :requested AND request_operation_id = :empty AND #previous = :previous":
+				if row == nil || sattr(row["owner_id"]) != sattr(v[":owner"]) || sattr(row["kind"]) != sattr(v[":kind"]) || row["generation"].(*types.AttributeValueMemberN).Value != v[":generation"].(*types.AttributeValueMemberN).Value || sattr(row["digest"]) != sattr(v[":digest"]) || row["format_version"].(*types.AttributeValueMemberN).Value != v[":version"].(*types.AttributeValueMemberN).Value || sattr(row["requested_at"]) != sattr(v[":requested"]) || sattr(row["request_operation_id"]) != sattr(v[":empty"]) {
+					return nil, errors.New("parent mismatch")
+				}
+				if v[":ledger"] != nil && (sattr(row["ledger_id"]) != sattr(v[":ledger"]) || sattr(row["operation_id"]) != sattr(v[":operation"]) || sattr(row["previous"]) != sattr(v[":previous"])) {
+					return nil, errors.New("parent event mismatch")
+				}
 			case "#token = :token":
-				if sattr(row["token"]) != sattr(v[":token"]) {
+				if row == nil || sattr(row["token"]) != sattr(v[":token"]) {
 					return nil, errors.New("lost lease")
 				}
 			case "operation_id = :request AND requested_at = :requested":
-				if sattr(row["operation_id"]) != sattr(v[":request"]) || sattr(row["requested_at"]) != sattr(v[":requested"]) {
+				if row == nil || sattr(row["operation_id"]) != sattr(v[":request"]) || sattr(row["requested_at"]) != sattr(v[":requested"]) {
 					return nil, errors.New("request mismatch")
 				}
 			case "format_version = :version AND #kind = :kind AND owner_id = :owner AND requested_at = :requested AND request_operation_id = :empty AND generation >= :one AND generation < :generation AND generation = :parentGeneration AND digest = :parentDigest":
+				if row == nil {
+					return nil, errors.New("parent missing")
+				}
 				gen, ge := strconv.ParseUint(row["generation"].(*types.AttributeValueMemberN).Value, 10, 64)
 				current, ce := strconv.ParseUint(v[":generation"].(*types.AttributeValueMemberN).Value, 10, 64)
 				if ge != nil || ce != nil || gen < 1 || gen >= current || v[":one"].(*types.AttributeValueMemberN).Value != "1" || it.ConditionCheck.ExpressionAttributeNames["#kind"] != "kind" || row["format_version"].(*types.AttributeValueMemberN).Value != v[":version"].(*types.AttributeValueMemberN).Value || sattr(row["kind"]) != sattr(v[":kind"]) || sattr(row["owner_id"]) != sattr(v[":owner"]) || sattr(row["requested_at"]) != sattr(v[":requested"]) || sattr(row["request_operation_id"]) != sattr(v[":empty"]) || row["generation"].(*types.AttributeValueMemberN).Value != v[":parentGeneration"].(*types.AttributeValueMemberN).Value || sattr(row["digest"]) != sattr(v[":parentDigest"]) {
 					return nil, errors.New("parent operation mismatch")
 				}
 			case "owner_id = :owner AND #kind = :kind AND #generation = :generation AND digest = :digest AND format_version = :version":
+				if row == nil {
+					return nil, errors.New("fence missing")
+				}
 				if it.ConditionCheck.ExpressionAttributeNames["#kind"] != "kind" || it.ConditionCheck.ExpressionAttributeNames["#generation"] != "generation" || sattr(row["owner_id"]) != sattr(v[":owner"]) || sattr(row["kind"]) != sattr(v[":kind"]) || row["generation"].(*types.AttributeValueMemberN).Value != v[":generation"].(*types.AttributeValueMemberN).Value || sattr(row["digest"]) != sattr(v[":digest"]) || row["format_version"].(*types.AttributeValueMemberN).Value != v[":version"].(*types.AttributeValueMemberN).Value {
 					return nil, errors.New("parent fence mismatch")
 				}
@@ -335,4 +363,62 @@ func TestEvidenceJournalBridgeEndToEndFake(t *testing.T) {
 		}
 	}
 	db.rows[ownerKey] = ownerState
+}
+
+func TestAdmissionV3JournalBridgeFake(t *testing.T) {
+	if os.Getenv("ARRAN_TEST_DATABASE_URL") == "" {
+		t.Skip("isolated PostgreSQL required")
+	}
+	ctx := identity.WithUser(context.Background(), 701)
+	r := openReconciliationRepository(t)
+	owner, err := r.activeEvidenceOwner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger, request, confirmation := "0123456789abcdef0123456789abcdef", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if err = r.RefreshWithdrawalBatchHealth(ctx); err != nil {
+		t.Fatal(err)
+	}
+	p, err := r.prepareWithdrawalV2Admission(ctx, 701, ledger, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sv := func(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
+	nv := func(v string) types.AttributeValue { return &types.AttributeValueMemberN{Value: v} }
+	db := &bridgeDB{rows: map[string]map[string]types.AttributeValue{"HEAD#" + ledger: {"pk": sv("HEAD#" + ledger), "generation": nv("0"), "digest": sv("")}, "STATE#" + ledger + "#" + owner: {"initialized": nv("1"), "withdrawal": nv("0"), "pending": nv("0"), "consent_version": sv("")}}}
+	cfg := evidenceauthority.Config{Account: "123456789012", Region: "ap-northeast-1", Table: "evidence", TableID: "fixture-id", LedgerID: ledger, PrincipalARN: "arn:aws:iam::123456789012:user/fixture"}
+	a, err := evidenceauthority.Open(ctx, db, bridgeIdentity{}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := evidencebridge.New(a, "evidence", ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := b.AcquireWithdrawal(ctx, ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = evidenceflow.ReconcileWithdrawal(ctx, r.WithdrawalJournal(), s, owner, request); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := r.WithdrawalJournal().LoadWithdrawal(ctx, owner, request)
+	if err != nil || loaded.Attempt == nil {
+		t.Fatal("missing request")
+	}
+	if _, err = r.reserveWithdrawalAdmissionCandidate(ctx, p, *loaded.Attempt, confirmation, s); err != nil {
+		t.Fatal(err)
+	}
+	db.loseAppend = true
+	if err = evidenceflow.ReconcileAdmission(ctx, r.AdmissionJournal(), s, owner, request); err == nil || db.writes != 2 {
+		t.Fatalf("lost response should remain unknown %v %d", err, db.writes)
+	}
+	r.db.DB.SetMaxIdleConns(0)
+	if err = evidenceflow.ReconcileAdmission(ctx, r.AdmissionJournal(), s, owner, request); err != nil || db.writes != 2 {
+		t.Fatalf("retry failed/duplicated %v %d", err, db.writes)
+	}
+	var count int
+	if err = r.db.DB.QueryRowContext(ctx, `SELECT count(*) FROM withdrawal_requests WHERE user_id=701`).Scan(&count); err != nil || count != 0 {
+		t.Fatal("candidate became accepted")
+	}
 }

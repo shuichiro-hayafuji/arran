@@ -165,7 +165,7 @@ func TestWithdrawalNamespaceMigrationWaitsForOldWriter(t *testing.T) {
 	}
 	r := openReconciliationRepository(t)
 	ctx := context.Background()
-	for _, q := range []string{`DROP TABLE withdrawal_admission_candidates`, `DROP TRIGGER evidence_intent_reserve_operation ON evidence_intents`, `DROP TRIGGER evidence_intent_identity_immutable ON evidence_intents`, `DROP TABLE evidence_operation_namespace`, `DELETE FROM schema_migrations WHERE version=27`} {
+	for _, q := range []string{`DROP TABLE withdrawal_admission_attempts`, `DROP TABLE withdrawal_admission_candidates`, `DROP TRIGGER evidence_intent_reserve_operation ON evidence_intents`, `DROP TRIGGER evidence_intent_identity_immutable ON evidence_intents`, `DROP TABLE evidence_operation_namespace`, `DELETE FROM schema_migrations WHERE version IN (27,28)`} {
 		if _, err := r.db.DB.ExecContext(ctx, q); err != nil {
 			t.Fatal(err)
 		}
@@ -240,5 +240,61 @@ func TestWithdrawalNamespaceMigrationWaitsForOldWriter(t *testing.T) {
 	}
 	if _, err = r.db.DB.ExecContext(ctx, `INSERT INTO withdrawal_admission_candidates(user_id,request_operation_id,confirmation_operation_id,owner_id,ledger_id,attempt_generation,attempt_digest,logical_at) VALUES(702,$1,$2,$3,'0123456789abcdef0123456789abcdef',1,repeat('a',64),clock_timestamp())`, request, op, owner); err == nil {
 		t.Fatal("collision with old writer accepted")
+	}
+}
+
+func TestWithdrawalAdmissionCandidateRejectsClockReversal(t *testing.T) {
+	if os.Getenv("ARRAN_TEST_DATABASE_URL") == "" {
+		t.Skip("isolated PostgreSQL required")
+	}
+	r := openReconciliationRepository(t)
+	ctx := context.Background()
+	userCtx := identity.WithUser(ctx, 701)
+	ledger, op, confirm := "0123456789abcdef0123456789abcdef", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if err := r.RefreshWithdrawalBatchHealth(ctx); err != nil {
+		t.Fatal(err)
+	}
+	p, err := r.prepareWithdrawalV2Admission(userCtx, 701, ledger, op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a preparation written by a database clock ahead of this one.
+	var future time.Time
+	if err = r.db.DB.QueryRowContext(ctx, `SELECT clock_timestamp() + interval '3 seconds'`).Scan(&future); err != nil {
+		t.Fatal(err)
+	}
+	p.RequestedAt = future.UTC().Format(time.RFC3339Nano)
+	if _, err = r.db.DB.ExecContext(ctx, `UPDATE evidence_intents SET request_time_utc=$1 WHERE user_id=701 AND operation_id=$2`, p.RequestedAt, op); err != nil {
+		t.Fatal(err)
+	}
+	e := restoreevidence.WithdrawalV2{Version: 2, LedgerID: ledger, OwnerID: p.OwnerID, OperationID: op, Kind: p.Kind, RequestedAt: p.RequestedAt, Generation: 1}
+	e.Digest = restoreevidence.WithdrawalV2Digest(e)
+	if err = r.bindWithdrawalV2Attempt(userCtx, p, e); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.reserveWithdrawalAdmissionCandidate(userCtx, p, e, confirm, candidateObservation{}); err == nil {
+		t.Fatal("backwards time reserved")
+	}
+	var count int
+	if err = r.db.DB.QueryRowContext(ctx, `SELECT count(*) FROM withdrawal_admission_candidates WHERE user_id=701`).Scan(&count); err != nil || count != 0 {
+		t.Fatal("backwards time left candidate")
+	}
+	// Wait on the DB clock rather than assuming wall-clock scheduling.
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		var now time.Time
+		if err = r.db.DB.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+			t.Fatal(err)
+		}
+		if !now.Before(future) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("clock did not catch up")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if _, err = r.reserveWithdrawalAdmissionCandidate(userCtx, p, e, confirm, candidateObservation{}); err != nil {
+		t.Fatalf("retry after clock recovery: %v", err)
 	}
 }
