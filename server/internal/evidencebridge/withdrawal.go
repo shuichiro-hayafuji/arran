@@ -96,3 +96,11 @@ func (s *WithdrawalSession) AppendAdmission(ctx context.Context, h restoreeviden
 	}
 	return s.store.AppendAdmissionV3(ctx, h, parent, e)
 }
+
+// ConfirmAdmission verifies an exact candidate under the same held lease.
+func (s *WithdrawalSession) ConfirmAdmission(ctx context.Context, e restoreevidence.AdmissionV3, p restoreevidence.WithdrawalV2) error {
+	if s.Valid(ctx) != nil {
+		return evidenceflow.ErrUnconfirmed
+	}
+	return s.store.ConfirmAdmissionV3(ctx, e, p)
+}
