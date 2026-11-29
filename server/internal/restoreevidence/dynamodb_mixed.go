@@ -230,3 +230,19 @@ func (s DynamoStore) readMixedEvent(ctx context.Context, generation uint64) (Mix
 	e := WithdrawalV2{Version: 2, LedgerID: ledger, Generation: n, OwnerID: owner, OperationID: operation, RequestOperationID: requestID, Kind: kind, RequestedAt: requestedAt, Previous: previous, Digest: digest}
 	return MixedRecord{Version: 2, V2: &e}, nil
 }
+
+// ValidateMixedBudget bounds untrusted mixed input before opening a DB transaction.
+func ValidateMixedBudget(records []MixedRecord) error {
+	if len(records) == 0 || len(records) > maxMixedReadEvents {
+		return ErrUnknown
+	}
+	used := 0
+	for _, record := range records {
+		var err error
+		used, err = countMixedRecordBytes(used, record)
+		if err != nil {
+			return ErrUnknown
+		}
+	}
+	return nil
+}

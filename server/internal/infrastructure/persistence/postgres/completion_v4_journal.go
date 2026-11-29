@@ -18,12 +18,16 @@ func (r *Repository) CompletionJournal() evidenceflow.CompletionJournal {
 }
 
 func loadCompletionV4(ctx context.Context, tx *sql.Tx, user int64, owner, request string) (evidenceflow.CompletionIntent, error) {
+	return loadCompletionV4Candidate(ctx, tx, user, owner, request, true)
+}
+
+func loadCompletionV4Candidate(ctx context.Context, tx *sql.Tx, user int64, owner, request string, requireNoSessions bool) (evidenceflow.CompletionIntent, error) {
 	var op, confirmation, ledger, digest string
 	var gen int64
 	var requested, logical, materialized, eligible, processed, confirmed, confirmationEligible, now time.Time
 	var valid bool
 	err := tx.QueryRowContext(ctx, `SELECT c.completion_operation_id,c.confirmation_operation_id,c.ledger_id,c.admission_generation,c.admission_digest,r.requested_at,m.logical_at,m.materialized_at,m.eligible_at,c.processed_at,a.confirmed_at,a.eligible_at,clock_timestamp(),NOT EXISTS(SELECT 1 FROM auth_sessions s WHERE s.user_id=c.user_id) FROM withdrawal_completion_candidates c JOIN withdrawal_materialization_candidates m ON m.user_id=c.user_id AND m.request_operation_id=c.request_operation_id AND m.confirmation_operation_id=c.confirmation_operation_id AND m.owner_id=c.owner_id AND m.ledger_id=c.ledger_id AND m.generation=c.admission_generation AND m.digest=c.admission_digest JOIN withdrawal_requests r ON r.user_id=c.user_id AND r.completed_at=c.processed_at JOIN withdrawal_admission_confirmations a ON a.user_id=c.user_id AND a.request_operation_id=c.request_operation_id AND a.confirmation_operation_id=c.confirmation_operation_id AND a.generation=c.admission_generation AND a.digest=c.admission_digest JOIN evidence_operation_namespace n ON n.operation_id=c.completion_operation_id AND n.owner_user_id=c.user_id AND n.source='withdrawal_completion' AND n.request_operation_id=c.request_operation_id WHERE c.user_id=$1 AND c.owner_id=$2 AND c.request_operation_id=$3`, user, owner, request).Scan(&op, &confirmation, &ledger, &gen, &digest, &requested, &logical, &materialized, &eligible, &processed, &confirmed, &confirmationEligible, &now, &valid)
-	if err != nil || !valid || gen <= 0 || !evidenceIDPattern.MatchString(op) || !requested.Equal(logical) || confirmed.Before(logical) || confirmed.After(materialized) || !confirmationEligible.Equal(admissionNextCutoff(confirmed)) || !eligible.Equal(admissionNextCutoff(materialized)) || processed.Before(eligible) || processed.After(now) {
+	if err != nil || (requireNoSessions && !valid) || gen <= 0 || !evidenceIDPattern.MatchString(op) || !requested.Equal(logical) || confirmed.Before(logical) || confirmed.After(materialized) || !confirmationEligible.Equal(admissionNextCutoff(confirmed)) || !eligible.Equal(admissionNextCutoff(materialized)) || processed.Before(eligible) || processed.After(now) {
 		return evidenceflow.CompletionIntent{}, errEvidenceIntentUnknown
 	}
 	ad, err := loadAdmissionV3(ctx, tx, user, owner, request)
