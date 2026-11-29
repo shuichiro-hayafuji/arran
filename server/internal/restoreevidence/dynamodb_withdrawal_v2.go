@@ -69,6 +69,31 @@ func validWithdrawalV2(e WithdrawalV2) bool {
 	}
 }
 
+// LookupWithdrawalV2 distinguishes a successfully read empty operation key
+// from a missing response. Found requires the exact durable DB attempt and all
+// associated markers; an old or malformed operation is never treated absent.
+func (s DynamoStore) LookupWithdrawalV2(ctx context.Context, expected WithdrawalV2, attempt *WithdrawalV2) (bool, bool, error) {
+	if !s.valid() || expected.Version != 2 || expected.LedgerID != s.LedgerID || !validID(expected.OwnerID) || !validID(expected.OperationID) {
+		return false, false, ErrUnknown
+	}
+	out, err := s.Client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &s.Table, Key: pk("OP#" + s.LedgerID + "#" + expected.OperationID), ConsistentRead: boolptr(true)})
+	if err != nil || out == nil {
+		return false, false, ErrUnknown
+	}
+	if len(out.Item) == 0 {
+		return true, false, nil
+	}
+	if attempt == nil || attempt.LedgerID != expected.LedgerID || attempt.OwnerID != expected.OwnerID || attempt.OperationID != expected.OperationID || attempt.Kind != expected.Kind || attempt.RequestedAt != expected.RequestedAt || attempt.RequestOperationID != expected.RequestOperationID || len(out.Item) != 8 || !matchesV2Strings(out.Item, map[string]string{"pk": "OP#" + s.LedgerID + "#" + expected.OperationID, "owner_id": attempt.OwnerID, "kind": attempt.Kind, "request_operation_id": attempt.RequestOperationID, "requested_at": attempt.RequestedAt, "digest": attempt.Digest}) {
+		return false, false, ErrUnknown
+	}
+	v, vok := out.Item["format_version"].(*types.AttributeValueMemberN)
+	g, gok := out.Item["generation"].(*types.AttributeValueMemberN)
+	if !vok || v == nil || v.Value != "2" || !gok || g == nil || g.Value != strconv.FormatUint(attempt.Generation, 10) || s.ConfirmWithdrawalV2(ctx, *attempt) != nil {
+		return false, false, ErrUnknown
+	}
+	return false, true, nil
+}
+
 // ConfirmWithdrawalV2 requires an exact receipt and the same event at its
 // generation. A missing receipt is unknown, including after a lost response.
 // This structural read does not prove table identity or the absence of writers.

@@ -118,6 +118,15 @@ func (s DynamoStore) readMixedHead(ctx context.Context) (Head, error) {
 	return Head{LedgerID: s.LedgerID, Generation: generation, Digest: digest.Value}, nil
 }
 
+// ReadWithdrawalHead requires the complete known head format. It does not
+// establish the head's authority or freshness.
+func (s DynamoStore) ReadWithdrawalHead(ctx context.Context) (Head, error) {
+	if !s.valid() {
+		return Head{}, ErrUnknown
+	}
+	return s.readMixedHead(ctx)
+}
+
 func (s DynamoStore) readMixedEvent(ctx context.Context, generation uint64) (MixedRecord, error) {
 	key := fmt.Sprintf("EVENT#%s#%020d", s.LedgerID, generation)
 	out, err := s.Client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &s.Table, Key: pk(key), ConsistentRead: boolptr(true)})

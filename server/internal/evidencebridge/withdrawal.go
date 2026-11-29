@@ -1,0 +1,73 @@
+package evidencebridge
+
+import (
+	"context"
+
+	"github.com/shuichirohayafuji/spendable-today/server/internal/evidenceauthority"
+	"github.com/shuichirohayafuji/spendable-today/server/internal/evidenceflow"
+	"github.com/shuichirohayafuji/spendable-today/server/internal/restoreevidence"
+)
+
+// WithdrawalSession is an unconnected adapter for a single held lease. Its
+// caller owns recovery and release. This does not establish AWS trust.
+type WithdrawalSession struct {
+	lease *evidenceauthority.Lease
+	store restoreevidence.DynamoStore
+}
+
+func (a *Authority) AcquireWithdrawal(ctx context.Context, ledger string) (*WithdrawalSession, error) {
+	if a == nil || ledger != a.ledger {
+		return nil, evidenceflow.ErrUnconfirmed
+	}
+	lease, err := a.authority.Acquire(ctx)
+	if err != nil || lease == nil {
+		return nil, evidenceflow.ErrUnconfirmed
+	}
+	return &WithdrawalSession{lease: lease, store: restoreevidence.DynamoStore{Client: lease.Client(), Table: a.table, LedgerID: a.ledger}}, nil
+}
+func (s *WithdrawalSession) Valid(ctx context.Context) error {
+	if s == nil || s.lease == nil {
+		return evidenceflow.ErrUnconfirmed
+	}
+	return s.lease.Valid(ctx)
+}
+func (s *WithdrawalSession) Release(ctx context.Context) error {
+	if s == nil || s.lease == nil {
+		return evidenceflow.ErrUnconfirmed
+	}
+	return s.lease.Release(ctx)
+}
+func (s *WithdrawalSession) ConfirmWithdrawal(ctx context.Context, e restoreevidence.WithdrawalV2) error {
+	if s.Valid(ctx) != nil {
+		return evidenceflow.ErrUnconfirmed
+	}
+	return s.store.ConfirmWithdrawalV2(ctx, e)
+}
+func (s *WithdrawalSession) LookupWithdrawal(ctx context.Context, expected restoreevidence.WithdrawalV2, attempt *restoreevidence.WithdrawalV2) (evidenceflow.Lookup, error) {
+	if s.Valid(ctx) != nil {
+		return evidenceflow.Unknown, evidenceflow.ErrUnconfirmed
+	}
+	absent, found, err := s.store.LookupWithdrawalV2(ctx, expected, attempt)
+	if err != nil {
+		return evidenceflow.Unknown, evidenceflow.ErrUnconfirmed
+	}
+	if absent {
+		return evidenceflow.Absent, nil
+	}
+	if found {
+		return evidenceflow.Found, nil
+	}
+	return evidenceflow.Unknown, evidenceflow.ErrUnconfirmed
+}
+func (s *WithdrawalSession) HeadWithdrawal(ctx context.Context) (restoreevidence.Head, error) {
+	if s.Valid(ctx) != nil {
+		return restoreevidence.Head{}, evidenceflow.ErrUnconfirmed
+	}
+	return s.store.ReadWithdrawalHead(ctx)
+}
+func (s *WithdrawalSession) AppendWithdrawal(ctx context.Context, head restoreevidence.Head, event restoreevidence.WithdrawalV2) error {
+	if s.Valid(ctx) != nil {
+		return evidenceflow.ErrUnconfirmed
+	}
+	return s.store.AppendWithdrawalV2OwnerFenced(ctx, head, event)
+}

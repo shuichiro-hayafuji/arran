@@ -101,6 +101,9 @@ func TestWithdrawalV2AtomicStorageAndReadback(t *testing.T) {
 	s := DynamoStore{Client: client, Table: "fixture", LedgerID: ledger}
 	e := WithdrawalV2{Version: 2, LedgerID: ledger, Generation: 1, OwnerID: owner, OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: "withdrawal_requested", RequestedAt: "2026-11-29T01:02:03Z"}
 	e.Digest = WithdrawalV2Digest(e)
+	if absent, found, err := s.LookupWithdrawalV2(context.Background(), e, nil); err != nil || !absent || found {
+		t.Fatal("empty operation was not absent")
+	}
 	lost = true
 	if err := s.appendWithdrawalV2(context.Background(), head, e); !errors.Is(err, ErrUnknown) {
 		t.Fatalf("lost response: %v", err)
@@ -116,11 +119,25 @@ func TestWithdrawalV2AtomicStorageAndReadback(t *testing.T) {
 	if err := s.ConfirmWithdrawalV2(context.Background(), e); err != nil {
 		t.Fatalf("fenced request: %v", err)
 	}
+	if absent, found, err := s.LookupWithdrawalV2(context.Background(), e, &e); err != nil || absent || !found {
+		t.Fatal("exact fenced operation not found")
+	}
+	if _, _, err := s.LookupWithdrawalV2(context.Background(), e, nil); err == nil {
+		t.Fatal("found without fixed attempt")
+	}
+	badAttempt := e
+	badAttempt.Digest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if _, _, err := s.LookupWithdrawalV2(context.Background(), e, &badAttempt); err == nil {
+		t.Fatal("mismatched first receipt accepted")
+	}
 	markerKey := "WITHDRAW#" + ledger + "#" + owner
 	marker := records[markerKey]
 	delete(records, markerKey)
 	if err := s.confirmWithdrawalV2Raw(context.Background(), e); !errors.Is(err, ErrUnknown) {
 		t.Fatal("missing request marker accepted")
+	}
+	if _, _, err := s.LookupWithdrawalV2(context.Background(), e, &e); err == nil {
+		t.Fatal("incomplete fenced receipt accepted")
 	}
 	records[markerKey] = marker
 	if err := s.appendWithdrawalV2(context.Background(), Head{LedgerID: ledger}, e); !errors.Is(err, ErrUnknown) {

@@ -122,6 +122,36 @@ func TestBridgeBindsTableLedgerAndSession(t *testing.T) {
 	}
 }
 
+func TestWithdrawalSessionBindsLedgerAndReportsAbsent(t *testing.T) {
+	ctx := context.Background()
+	id := "0123456789abcdef0123456789abcdef"
+	cfg := evidenceauthority.Config{Account: "123456789012", Region: "ap-northeast-1", Table: "evidence", TableID: "fixture-id", LedgerID: id, PrincipalARN: "arn:aws:iam::123456789012:user/fixture"}
+	db := &stubDB{}
+	authority, err := evidenceauthority.Open(ctx, db, stubIdentity{}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := New(authority, "evidence", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.AcquireWithdrawal(ctx, "11111111111111111111111111111111"); err == nil {
+		t.Fatal("other ledger accepted")
+	}
+	s, err := b.AcquireWithdrawal(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := restoreevidence.WithdrawalV2{Version: 2, LedgerID: id, OwnerID: "fedcba9876543210fedcba9876543210", OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: "withdrawal_requested", RequestedAt: "2026-11-29T01:02:03Z"}
+	if state, err := s.LookupWithdrawal(ctx, e, nil); err != nil || state != evidenceflow.Absent {
+		t.Fatalf("missing operation: %v %v", state, err)
+	}
+	db.fail = true
+	if state, err := s.LookupWithdrawal(ctx, e, nil); err == nil || state != evidenceflow.Unknown {
+		t.Fatal("failed read treated as absent")
+	}
+}
+
 func TestBridgeAppendRequiresOwnerState(t *testing.T) {
 	ctx := context.Background()
 	id, owner := "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
