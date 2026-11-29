@@ -95,6 +95,7 @@ func TestRuntimeRoleChecksMigrationsWithoutDDL(t *testing.T) {
 	grant := strings.ReplaceAll(string(grantSQL), "SCHEMA public", "SCHEMA "+schema)
 	grant = strings.ReplaceAll(grant, "public.", schema+".")
 	grant = strings.ReplaceAll(grant, "arran_runtime", runtimeRole)
+	exec("DROP TABLE " + schema + ".withdrawal_completion_attempts")
 	exec("DROP TABLE " + schema + ".withdrawal_completion_candidates")
 	exec("DROP TABLE " + schema + ".withdrawal_materialization_candidates")
 	exec("DROP TABLE " + schema + ".withdrawal_admission_confirmations")
@@ -187,6 +188,9 @@ func TestRuntimeRoleChecksMigrationsWithoutDDL(t *testing.T) {
 		}
 		if err := admin.QueryRowContext(ctx, "SELECT has_table_privilege($1,$2,$3)", runtimeRole, schema+".withdrawal_completion_candidates", tc.privilege).Scan(&allowed); err != nil || allowed != tc.want {
 			t.Fatalf("completion candidate %s privilege: %v %v", tc.privilege, allowed, err)
+		}
+		if err := admin.QueryRowContext(ctx, "SELECT has_table_privilege($1,$2,$3)", runtimeRole, schema+".withdrawal_completion_attempts", tc.privilege).Scan(&allowed); err != nil || allowed != tc.want {
+			t.Fatalf("completion attempt %s privilege: %v %v", tc.privilege, allowed, err)
 		}
 		if err := admin.QueryRowContext(ctx, "SELECT has_table_privilege($1,$2,$3)", runtimeRole, schema+".evidence_operation_namespace", tc.privilege).Scan(&allowed); err != nil || allowed != tc.want {
 			t.Fatalf("operation namespace %s privilege: %v %v", tc.privilege, allowed, err)

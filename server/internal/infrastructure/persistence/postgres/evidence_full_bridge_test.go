@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
@@ -141,7 +143,16 @@ func (d *bridgeDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWr
 					return nil, errors.New("parent fence mismatch")
 				}
 			default:
-				return nil, errors.New("unknown condition")
+				if !strings.HasPrefix(*it.ConditionCheck.ConditionExpression, "#n0 = :v0") || row == nil {
+					return nil, errors.New("unknown condition")
+				}
+				for key, field := range it.ConditionCheck.ExpressionAttributeNames {
+					value := strings.Replace(key, "#n", ":v", 1)
+					if !reflect.DeepEqual(row[field], v[value]) {
+						return nil, errors.New("exact condition mismatch")
+					}
+				}
+
 			}
 		}
 		if it.Delete != nil {
@@ -383,6 +394,14 @@ func TestAdmissionV3JournalBridgeFake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var prior time.Time
+	if err = r.db.DB.QueryRowContext(ctx, `SELECT date_trunc('day', clock_timestamp() AT TIME ZONE 'Asia/Tokyo') AT TIME ZONE 'Asia/Tokyo' - interval '2 minutes'`).Scan(&prior); err != nil {
+		t.Fatal(err)
+	}
+	p.RequestedAt = prior.Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+	if _, err = r.db.DB.ExecContext(ctx, `UPDATE evidence_intents SET request_time_utc=$1 WHERE user_id=701 AND operation_id=$2`, p.RequestedAt, request); err != nil {
+		t.Fatal(err)
+	}
 	sv := func(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
 	nv := func(v string) types.AttributeValue { return &types.AttributeValueMemberN{Value: v} }
 	db := &bridgeDB{rows: map[string]map[string]types.AttributeValue{"HEAD#" + ledger: {"pk": sv("HEAD#" + ledger), "generation": nv("0"), "digest": sv("")}, "STATE#" + ledger + "#" + owner: {"initialized": nv("1"), "withdrawal": nv("0"), "pending": nv("0"), "consent_version": sv("")}}}
@@ -409,6 +428,15 @@ func TestAdmissionV3JournalBridgeFake(t *testing.T) {
 	if _, err = r.reserveWithdrawalAdmissionCandidate(ctx, p, *loaded.Attempt, confirmation, s); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = r.db.DB.ExecContext(ctx, `ALTER TABLE withdrawal_admission_candidates DISABLE TRIGGER withdrawal_admission_candidates_immutable`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `UPDATE withdrawal_admission_candidates SET logical_at=$1 WHERE user_id=701`, prior); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `ALTER TABLE withdrawal_admission_candidates ENABLE TRIGGER withdrawal_admission_candidates_immutable`); err != nil {
+		t.Fatal(err)
+	}
 	db.loseAppend = true
 	if err = evidenceflow.ReconcileAdmission(ctx, r.AdmissionJournal(), s, owner, request); err == nil || db.writes != 2 {
 		t.Fatalf("lost response should remain unknown %v %d", err, db.writes)
@@ -420,5 +448,39 @@ func TestAdmissionV3JournalBridgeFake(t *testing.T) {
 	var count int
 	if err = r.db.DB.QueryRowContext(ctx, `SELECT count(*) FROM withdrawal_requests WHERE user_id=701`).Scan(&count); err != nil || count != 0 {
 		t.Fatal("candidate became accepted")
+	}
+	if _, err = r.recordAdmissionConfirmationCandidate(ctx, owner, request, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `ALTER TABLE withdrawal_admission_confirmations DISABLE TRIGGER withdrawal_admission_confirmations_immutable`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `UPDATE withdrawal_admission_confirmations SET confirmed_at=$1,eligible_at=$2 WHERE user_id=701`, prior.Add(time.Minute), admissionNextCutoff(prior)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `ALTER TABLE withdrawal_admission_confirmations ENABLE TRIGGER withdrawal_admission_confirmations_immutable`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.materializeWithdrawalCandidate(ctx, owner, request, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `ALTER TABLE withdrawal_materialization_candidates DISABLE TRIGGER withdrawal_materialization_candidates_immutable`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `UPDATE withdrawal_materialization_candidates SET materialized_at=$1,eligible_at=$2 WHERE user_id=701`, prior.Add(90*time.Second), admissionNextCutoff(prior)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.db.DB.ExecContext(ctx, `ALTER TABLE withdrawal_materialization_candidates ENABLE TRIGGER withdrawal_materialization_candidates_immutable`); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.completeWithdrawalV3Candidate(ctx, 701, admissionNextCutoff(prior)); err != nil {
+		t.Fatal(err)
+	}
+	db.loseAppend = true
+	if err = evidenceflow.ReconcileCompletion(ctx, r.CompletionJournal(), s, owner, request); err == nil || db.writes != 3 {
+		t.Fatalf("lost completion %v writes=%d", err, db.writes)
+	}
+	if err = evidenceflow.ReconcileCompletion(ctx, r.CompletionJournal(), s, owner, request); err != nil || db.writes != 3 {
+		t.Fatalf("completion retry %v writes=%d", err, db.writes)
 	}
 }

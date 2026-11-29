@@ -77,15 +77,18 @@ func (s DynamoStore) InspectMixedRead(ctx context.Context, lease ReadLease, maxE
 
 func countMixedRecordBytes(used int, record MixedRecord) (int, error) {
 	var fields []string
-	if record.V1 != nil && record.V2 == nil && record.V3 == nil {
+	if record.V1 != nil && record.V2 == nil && record.V3 == nil && record.V4 == nil {
 		e := record.V1
 		fields = []string{e.LedgerID, e.OwnerID, e.OperationID, e.RelatedOperationID, e.PolicyVersion, e.Kind, e.Previous, e.Digest}
-	} else if record.V1 == nil && record.V2 != nil && record.V3 == nil {
+	} else if record.V1 == nil && record.V2 != nil && record.V3 == nil && record.V4 == nil {
 		e := record.V2
 		fields = []string{e.LedgerID, e.OwnerID, e.OperationID, e.RequestOperationID, e.Kind, e.RequestedAt, e.Previous, e.Digest}
-	} else if record.V1 == nil && record.V2 == nil && record.V3 != nil {
+	} else if record.V1 == nil && record.V2 == nil && record.V3 != nil && record.V4 == nil {
 		e := record.V3
 		fields = []string{e.LedgerID, e.OwnerID, e.OperationID, e.PreparationOperationID, e.PreparationDigest, e.LogicalAt, e.Previous, e.Digest}
+	} else if record.V1 == nil && record.V2 == nil && record.V3 == nil && record.V4 != nil {
+		e := record.V4
+		fields = []string{e.LedgerID, e.OwnerID, e.OperationID, e.RequestOperationID, e.AdmissionOperationID, e.AdmissionDigest, e.EligibleAt, e.ProcessedAt, e.Previous, e.Digest}
 	} else {
 		return 0, ErrUnknown
 	}
@@ -192,6 +195,29 @@ func (s DynamoStore) readMixedEvent(ctx context.Context, generation uint64) (Mix
 			return MixedRecord{}, ErrUnknown
 		}
 		return MixedRecord{Version: 3, V3: &e}, nil
+	}
+	if ok && v != nil && v.Value == "4" {
+		if len(out.Item) != 15 || kind != "withdrawal_completed_v4" {
+			return MixedRecord{}, ErrUnknown
+		}
+		request, ok1 := str("request_operation_id")
+		admission, ok2 := str("admission_operation_id")
+		admissionDigest, ok3 := str("admission_digest")
+		eligible, ok4 := str("eligible_at")
+		processed, ok5 := str("processed_at")
+		admissionGen, ok6 := out.Item["admission_generation"].(*types.AttributeValueMemberN)
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || admissionGen == nil {
+			return MixedRecord{}, ErrUnknown
+		}
+		ag, e := strconv.ParseUint(admissionGen.Value, 10, 64)
+		if e != nil || strconv.FormatUint(ag, 10) != admissionGen.Value {
+			return MixedRecord{}, ErrUnknown
+		}
+		event := CompletionV4{Version: 4, LedgerID: ledger, OwnerID: owner, OperationID: operation, RequestOperationID: request, AdmissionOperationID: admission, Generation: n, AdmissionGeneration: ag, AdmissionDigest: admissionDigest, EligibleAt: eligible, ProcessedAt: processed, Previous: previous, Digest: digest}
+		if !validCompletionV4(event) {
+			return MixedRecord{}, ErrUnknown
+		}
+		return MixedRecord{Version: 4, V4: &event}, nil
 	}
 	if !ok || v == nil || v.Value != "2" || len(out.Item) != 11 {
 		return MixedRecord{}, ErrUnknown

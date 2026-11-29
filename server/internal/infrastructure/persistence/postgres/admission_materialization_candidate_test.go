@@ -130,7 +130,8 @@ func TestWithdrawalMaterializationCandidateAndBatch(t *testing.T) {
 	if err = r.completeWithdrawalV3Candidate(base, 701, first.EligibleAt); err == nil {
 		t.Fatal("future cutoff accepted under lock")
 	}
-	if err = r.runWithdrawalV3BatchCandidate(base, time.Now()); err != nil {
+	// Leave room for small host/database clock differences.
+	if err = r.runWithdrawalV3BatchCandidate(base, time.Now().Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	var active bool
@@ -263,6 +264,7 @@ func TestWithdrawalMaterializationCandidateAndBatch(t *testing.T) {
 	if err = r.completeWithdrawalV3Candidate(base, 701, cutoff); err != nil {
 		t.Fatal("completion retry", err)
 	}
+	checkCompletionJournal(t, ctx, other, r, p.OwnerID, op)
 	// A partial restore may lose the request while retaining both receipts.
 	if _, err = r.db.DB.ExecContext(base, `DELETE FROM withdrawal_requests WHERE user_id=701`); err != nil {
 		t.Fatal(err)
@@ -300,7 +302,7 @@ func TestWithdrawalMaterializationCandidateAndBatch(t *testing.T) {
 	if _, err = r.db.DB.ExecContext(base, `ALTER TABLE withdrawal_admission_confirmations ENABLE TRIGGER withdrawal_admission_confirmations_immutable`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = r.db.DB.ExecContext(base, `ALTER TABLE withdrawal_completion_candidates DISABLE TRIGGER withdrawal_completion_candidates_immutable; DELETE FROM withdrawal_completion_candidates WHERE user_id=701; ALTER TABLE withdrawal_completion_candidates ENABLE TRIGGER withdrawal_completion_candidates_immutable`); err != nil {
+	if _, err = r.db.DB.ExecContext(base, `ALTER TABLE withdrawal_completion_attempts DISABLE TRIGGER withdrawal_completion_attempts_immutable; DELETE FROM withdrawal_completion_attempts WHERE user_id=701; ALTER TABLE withdrawal_completion_attempts ENABLE TRIGGER withdrawal_completion_attempts_immutable; ALTER TABLE withdrawal_completion_candidates DISABLE TRIGGER withdrawal_completion_candidates_immutable; DELETE FROM withdrawal_completion_candidates WHERE user_id=701; ALTER TABLE withdrawal_completion_candidates ENABLE TRIGGER withdrawal_completion_candidates_immutable`); err != nil {
 		t.Fatal(err)
 	}
 	if err = r.completeWithdrawalV3Candidate(base, 701, cutoff); err == nil {

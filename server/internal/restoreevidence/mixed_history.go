@@ -15,6 +15,7 @@ type MixedRecord struct {
 	V1      *Entry
 	V2      *WithdrawalV2
 	V3      *AdmissionV3
+	V4      *CompletionV4
 }
 
 type UntrustedWithdrawal struct {
@@ -31,6 +32,7 @@ type UntrustedMixedInspection struct {
 	Withdrawals   []UntrustedWithdrawal
 	ConsentEvents []Entry
 	Admissions    []AdmissionV3
+	Completions   []CompletionV4
 }
 
 // InspectMixedHistory performs a structural, offline inspection only. Owners
@@ -65,23 +67,29 @@ func InspectMixedHistory(head Head, records []MixedRecord, candidateOwners []str
 		var ledger, owner, operation, prior, digest string
 		var generation uint64
 		switch {
-		case record.Version == 1 && record.V1 != nil && record.V2 == nil && record.V3 == nil:
+		case record.Version == 1 && record.V1 != nil && record.V2 == nil && record.V3 == nil && record.V4 == nil:
 			e := *record.V1
 			ledger, owner, operation, prior, digest, generation = e.LedgerID, e.OwnerID, e.OperationID, e.Previous, e.Digest, e.Generation
 			if !validDigest(digest) || Digest(e) != digest {
 				return UntrustedMixedInspection{}, fmt.Errorf("invalid v1 digest at %d", i+1)
 			}
-		case record.Version == 2 && record.V1 == nil && record.V2 != nil && record.V3 == nil && record.V2.Version == 2:
+		case record.Version == 2 && record.V1 == nil && record.V2 != nil && record.V3 == nil && record.V4 == nil && record.V2.Version == 2:
 			e := *record.V2
 			ledger, owner, operation, prior, digest, generation = e.LedgerID, e.OwnerID, e.OperationID, e.Previous, e.Digest, e.Generation
 			if !validDigest(digest) || WithdrawalV2Digest(e) != digest {
 				return UntrustedMixedInspection{}, fmt.Errorf("invalid v2 digest at %d", i+1)
 			}
-		case record.Version == 3 && record.V1 == nil && record.V2 == nil && record.V3 != nil:
+		case record.Version == 3 && record.V1 == nil && record.V2 == nil && record.V3 != nil && record.V4 == nil:
 			e := *record.V3
 			ledger, owner, operation, prior, digest, generation = e.LedgerID, e.OwnerID, e.OperationID, e.Previous, e.Digest, e.Generation
 			if !validAdmissionV3(e) {
 				return UntrustedMixedInspection{}, fmt.Errorf("invalid v3 event at %d", i+1)
+			}
+		case record.Version == 4 && record.V1 == nil && record.V2 == nil && record.V3 == nil && record.V4 != nil:
+			e := *record.V4
+			ledger, owner, operation, prior, digest, generation = e.LedgerID, e.OwnerID, e.OperationID, e.Previous, e.Digest, e.Generation
+			if !validCompletionV4(e) {
+				return UntrustedMixedInspection{}, fmt.Errorf("invalid v4 event at %d", i+1)
 			}
 		default:
 			return UntrustedMixedInspection{}, fmt.Errorf("invalid mixed version or payload at %d", i+1)
@@ -144,14 +152,14 @@ func InspectMixedHistory(head Head, records []MixedRecord, candidateOwners []str
 				result.Withdrawals = append(result.Withdrawals, UntrustedWithdrawal{OwnerID: owner, RequestOperationID: operation, RequestedAt: e.RequestedAt})
 			case "withdrawal_completed":
 				index, ok := requests[e.RequestOperationID]
-				if !validID(e.RequestOperationID) || !ok || e.RequestOperationID == operation || result.Withdrawals[index].OwnerID != owner || result.Withdrawals[index].RequestedAt != e.RequestedAt || result.Withdrawals[index].Completed {
+				if !validID(e.RequestOperationID) || !ok || admissions[e.RequestOperationID] || e.RequestOperationID == operation || result.Withdrawals[index].OwnerID != owner || result.Withdrawals[index].RequestedAt != e.RequestedAt || result.Withdrawals[index].Completed {
 					return UntrustedMixedInspection{}, errors.New("completion lacks a unique matching withdrawal request")
 				}
 				result.Withdrawals[index].Completed = true
 			default:
 				return UntrustedMixedInspection{}, errors.New("unknown v2 event")
 			}
-		} else {
+		} else if record.Version == 3 {
 			e := *record.V3
 			index, ok := requests[e.PreparationOperationID]
 			if !ok || result.Withdrawals[index].OwnerID != owner || result.Withdrawals[index].Completed || admissions[e.PreparationOperationID] {
@@ -168,6 +176,23 @@ func InspectMixedHistory(head Head, records []MixedRecord, candidateOwners []str
 			}
 			admissions[e.PreparationOperationID] = true
 			result.Admissions = append(result.Admissions, e)
+		} else {
+			e := *record.V4
+			index, ok := requests[e.RequestOperationID]
+			if !ok || result.Withdrawals[index].OwnerID != owner || result.Withdrawals[index].Completed || !admissions[e.RequestOperationID] {
+				return UntrustedMixedInspection{}, errors.New("completion lacks admitted withdrawal")
+			}
+			parent := records[e.AdmissionGeneration-1]
+			if parent.Version != 3 || parent.V3 == nil || parent.V3.OwnerID != owner || parent.V3.OperationID != e.AdmissionOperationID || parent.V3.PreparationOperationID != e.RequestOperationID || parent.V3.Digest != e.AdmissionDigest {
+				return UntrustedMixedInspection{}, errors.New("completion admission mismatch")
+			}
+			logical, _ := time.Parse(time.RFC3339Nano, parent.V3.LogicalAt)
+			eligible, _ := time.Parse(time.RFC3339Nano, e.EligibleAt)
+			if !eligible.After(logical) {
+				return UntrustedMixedInspection{}, errors.New("completion eligibility precedes admission")
+			}
+			result.Withdrawals[index].Completed = true
+			result.Completions = append(result.Completions, e)
 		}
 		previous = digest
 	}

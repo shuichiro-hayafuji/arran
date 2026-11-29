@@ -36,7 +36,7 @@ func PlanOwnerStates(head Head, records []MixedRecord, candidates []string) (Unt
 	for _, record := range records {
 		// A v3 acceptance uses a distinct logical time. The current plan's
 		// RequestedAt is the v2 preparation time and cannot represent it safely.
-		if record.V3 != nil {
+		if record.V3 != nil || record.V4 != nil {
 			return UntrustedOwnerStatePlan{}, errors.New("v3 admission state requires reconciliation")
 		}
 		var err error

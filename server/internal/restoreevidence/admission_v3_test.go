@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -34,6 +36,7 @@ func TestAdmissionV3AtomicReadback(t *testing.T) {
 	rows["HEAD#"+ledger] = map[string]types.AttributeValue{"pk": stringValue("HEAD#" + ledger), "generation": numberValue(1), "digest": stringValue(parent.Digest)}
 	rows["STATE#"+ledger+"#"+owner] = map[string]types.AttributeValue{"initialized": numberValue(1), "withdrawal": numberValue(1), "pending": numberValue(0), "consent_version": stringValue("v1")}
 	lost, mutate := false, false
+	mutateCompletion := ""
 	fake := fakeDynamo{get: func(in *dynamodb.GetItemInput) (*dynamodb.GetItemOutput, error) {
 		reads++
 		if in.ConsistentRead == nil || !*in.ConsistentRead {
@@ -42,6 +45,103 @@ func TestAdmissionV3AtomicReadback(t *testing.T) {
 		return &dynamodb.GetItemOutput{Item: rows[str(in.Key, "pk")]}, nil
 	}, write: func(in *dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
 		calls++
+		if len(in.TransactItems) == 14 {
+			u := in.TransactItems[0].Update
+			if u == nil || str(u.Key, "pk") != "HEAD#"+ledger || u.ConditionExpression == nil || *u.ConditionExpression != "#g = :old AND #d = :previous" || u.UpdateExpression == nil || *u.UpdateExpression != "SET #g = :next, #d = :digest" || !reflect.DeepEqual(u.ExpressionAttributeNames, map[string]string{"#g": "generation", "#d": "digest"}) {
+				t.Fatal("invalid head guard")
+			}
+			if mutateCompletion == "state" {
+				rows["STATE#"+ledger+"#"+owner]["pending"] = numberValue(1)
+			}
+			if mutateCompletion == "parent" {
+				rows["WITHDRAW#"+ledger+"#"+owner]["requested_at"] = stringValue("changed")
+			}
+			expectedKeys := []string{"OP#" + ledger + "#" + parent.OperationID, "FENCED#" + ledger + "#" + parent.OperationID, fmt.Sprintf("EVENT#%s#%020d", ledger, parent.Generation), "WITHDRAW#" + ledger + "#" + owner, "OP#" + ledger + "#" + e.OperationID, "FENCED#" + ledger + "#" + e.OperationID, fmt.Sprintf("EVENT#%s#%020d", ledger, e.Generation), "ADMISSION#" + ledger + "#" + parent.OperationID}
+			expectedFields := [][]string{{"owner_id", "kind", "generation", "digest", "format_version", "requested_at", "request_operation_id"}, {"owner_id", "kind", "generation", "digest", "format_version"}, {"owner_id", "kind", "generation", "digest", "format_version", "ledger_id", "operation_id", "request_operation_id", "requested_at", "previous"}, {"operation_id", "requested_at"}, {"owner_id", "kind", "generation", "digest", "format_version"}, {"owner_id", "kind", "generation", "digest", "format_version"}, {"owner_id", "kind", "generation", "digest", "format_version", "ledger_id", "operation_id", "preparation_operation_id", "preparation_generation", "preparation_digest", "logical_at", "previous"}, {"owner_id", "operation_id", "digest"}}
+			for i, wantKey := range expectedKeys {
+				c := in.TransactItems[5+i].ConditionCheck
+				if c == nil || str(c.Key, "pk") != wantKey {
+					t.Fatal("wrong parent key")
+				}
+				fields := append([]string(nil), expectedFields[i]...)
+				sort.Strings(fields)
+				parts := make([]string, 0, len(fields))
+				for n, field := range fields {
+					name := fmt.Sprintf("#n%d", n)
+					value := fmt.Sprintf(":v%d", n)
+					parts = append(parts, name+" = "+value)
+					if c.ExpressionAttributeNames[name] != field || !reflect.DeepEqual(c.ExpressionAttributeValues[value], rows[wantKey][field]) {
+						return nil, errors.New("parent mismatch")
+					}
+				}
+				if len(c.ExpressionAttributeNames) != len(fields) || len(c.ExpressionAttributeValues) != len(fields) || c.ConditionExpression == nil || *c.ConditionExpression != strings.Join(parts, " AND ") {
+					t.Fatal("incomplete condition")
+				}
+			}
+			state := in.TransactItems[13].ConditionCheck
+			stateKey := "STATE#" + ledger + "#" + owner
+			if state == nil || str(state.Key, "pk") != stateKey || state.ConditionExpression == nil || *state.ConditionExpression != "#init = :one AND #withdrawal = :one AND #pending = :zero AND attribute_type(#consent, :stringType)" || !reflect.DeepEqual(state.ExpressionAttributeNames, map[string]string{"#init": "initialized", "#withdrawal": "withdrawal", "#pending": "pending", "#consent": "consent_version"}) || !reflect.DeepEqual(state.ExpressionAttributeValues, map[string]types.AttributeValue{":one": numberValue(1), ":zero": numberValue(0), ":stringType": stringValue("S")}) {
+				t.Fatal("invalid state check")
+			}
+			stateRow := rows[stateKey]
+			if !reflect.DeepEqual(stateRow["initialized"], numberValue(1)) || !reflect.DeepEqual(stateRow["withdrawal"], numberValue(1)) || !reflect.DeepEqual(stateRow["pending"], numberValue(0)) {
+				return nil, errors.New("state changed")
+			}
+			if _, ok := stateRow["consent_version"].(*types.AttributeValueMemberS); !ok {
+				return nil, errors.New("consent changed")
+			}
+			keys := map[string]bool{}
+			for _, it := range in.TransactItems {
+				var key string
+				if it.Put != nil {
+					key = str(it.Put.Item, "pk")
+					if rows[key] != nil || it.Put.ConditionExpression == nil || *it.Put.ConditionExpression != "attribute_not_exists(pk)" {
+						return nil, errors.New("duplicate")
+					}
+				}
+				if it.Update != nil {
+					key = str(it.Update.Key, "pk")
+					row := rows[key]
+					if row == nil || !reflect.DeepEqual(row["generation"], it.Update.ExpressionAttributeValues[":old"]) || !reflect.DeepEqual(row["digest"], it.Update.ExpressionAttributeValues[":previous"]) {
+						return nil, errors.New("head conflict")
+					}
+				}
+				if it.ConditionCheck != nil {
+					c := it.ConditionCheck
+					key = str(c.Key, "pk")
+					row := rows[key]
+					if row == nil {
+						return nil, errors.New("missing condition")
+					}
+					if key != "STATE#"+ledger+"#"+owner {
+						for n, field := range c.ExpressionAttributeNames {
+							v := strings.Replace(n, "#n", ":v", 1)
+							if !reflect.DeepEqual(row[field], c.ExpressionAttributeValues[v]) {
+								return nil, errors.New("changed parent")
+							}
+						}
+					}
+				}
+				if key == "" || keys[key] {
+					t.Fatal("duplicate transaction key")
+				}
+				keys[key] = true
+			}
+			for _, it := range in.TransactItems {
+				if it.Put != nil {
+					rows[str(it.Put.Item, "pk")] = it.Put.Item
+				}
+				if it.Update != nil {
+					row := rows[str(it.Update.Key, "pk")]
+					row["generation"] = it.Update.ExpressionAttributeValues[":next"]
+					row["digest"] = it.Update.ExpressionAttributeValues[":digest"]
+				}
+			}
+			if lost {
+				return nil, errors.New("response lost")
+			}
+			return &dynamodb.TransactWriteItemsOutput{}, nil
+		}
 		if len(in.TransactItems) != 11 {
 			t.Fatalf("transaction size %d", len(in.TransactItems))
 		}
@@ -191,6 +291,84 @@ func TestAdmissionV3AtomicReadback(t *testing.T) {
 	second.Digest = AdmissionV3Digest(second)
 	if err := s.AppendAdmissionV3(context.Background(), Head{LedgerID: ledger, Generation: 2, Digest: e.Digest}, parent, second); err == nil {
 		t.Fatal("second admission accepted")
+	}
+	completion := CompletionV4{Version: 4, LedgerID: ledger, OwnerID: owner, OperationID: "dddddddddddddddddddddddddddddddd", RequestOperationID: parent.OperationID, AdmissionOperationID: e.OperationID, AdmissionGeneration: e.Generation, AdmissionDigest: e.Digest, EligibleAt: "2026-11-29T15:00:00Z", ProcessedAt: "2026-11-29T15:00:01Z", Generation: 3, Previous: e.Digest}
+	completion.Digest = CompletionV4Digest(completion)
+	completionExpected := completion
+	completionExpected.Generation = 0
+	completionExpected.Previous = ""
+	completionExpected.Digest = ""
+	for _, change := range []func(*WithdrawalV2, *AdmissionV3, *CompletionV4){
+		func(p *WithdrawalV2, a *AdmissionV3, c *CompletionV4) {
+			p.OwnerID = "11111111111111111111111111111111"
+			p.Digest = WithdrawalV2Digest(*p)
+		},
+		func(p *WithdrawalV2, a *AdmissionV3, c *CompletionV4) {
+			p.LedgerID = "11111111111111111111111111111111"
+			p.Digest = WithdrawalV2Digest(*p)
+		},
+		func(p *WithdrawalV2, a *AdmissionV3, c *CompletionV4) {
+			a.PreparationGeneration++
+			a.Digest = AdmissionV3Digest(*a)
+			c.AdmissionDigest = a.Digest
+		},
+		func(p *WithdrawalV2, a *AdmissionV3, c *CompletionV4) {
+			a.LogicalAt = "2026-11-29T01:02:02Z"
+			a.Digest = AdmissionV3Digest(*a)
+			c.AdmissionDigest = a.Digest
+		},
+	} {
+		pp, aa, cc := parent, e, completionExpected
+		change(&pp, &aa, &cc)
+		before := reads
+		if _, _, err := s.LookupCompletionV4(context.Background(), cc, nil, pp, aa); err == nil || reads != before {
+			t.Fatal("invalid parent read from store")
+		}
+	}
+	wrongAttempt := completion
+	wrongAttempt.OperationID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	wrongAttempt.Digest = CompletionV4Digest(wrongAttempt)
+	beforeReads := reads
+	if _, _, err := s.LookupCompletionV4(context.Background(), completionExpected, &wrongAttempt, parent, e); err == nil || reads != beforeReads {
+		t.Fatal("different attempt read from store")
+	}
+	for _, mutation := range []string{"state", "parent"} {
+		mutateCompletion = mutation
+		if err := s.AppendCompletionV4(context.Background(), Head{LedgerID: ledger, Generation: e.Generation, Digest: e.Digest}, parent, e, completion); err == nil {
+			t.Fatalf("%s mutation accepted", mutation)
+		}
+		rows["STATE#"+ledger+"#"+owner]["pending"] = numberValue(0)
+		rows["WITHDRAW#"+ledger+"#"+owner]["requested_at"] = stringValue(parent.RequestedAt)
+	}
+	mutateCompletion = ""
+	lost = true
+	if err := s.AppendCompletionV4(context.Background(), Head{LedgerID: ledger, Generation: e.Generation, Digest: e.Digest}, parent, e, completion); err == nil {
+		t.Fatal("lost completion response accepted")
+	}
+	lost = false
+	absent, found, err := s.LookupCompletionV4(context.Background(), completionExpected, &completion, parent, e)
+	if err != nil || absent || !found {
+		t.Fatalf("completion retry failed: %v", err)
+	}
+	headRow := rows["HEAD#"+ledger]
+	delete(rows, "HEAD#"+ledger)
+	if _, _, err := s.LookupCompletionV4(context.Background(), completionExpected, &completion, parent, e); err == nil {
+		t.Fatal("missing head accepted")
+	}
+	rows["HEAD#"+ledger] = headRow
+	headRow["generation"] = numberValue(2)
+	if _, _, err := s.LookupCompletionV4(context.Background(), completionExpected, &completion, parent, e); err == nil {
+		t.Fatal("rolled back head accepted")
+	}
+	headRow["generation"] = numberValue(3)
+	headRow["digest"] = stringValue(strings.Repeat("f", 64))
+	if _, _, err := s.LookupCompletionV4(context.Background(), completionExpected, &completion, parent, e); err == nil {
+		t.Fatal("wrong head digest accepted")
+	}
+	headRow["digest"] = stringValue(completion.Digest)
+	delete(rows, "FINISH#"+ledger+"#"+parent.OperationID)
+	if err := s.ConfirmCompletionV4(context.Background(), completion, parent, e); err == nil {
+		t.Fatal("missing completion marker accepted")
 	}
 	delete(rows, "ADMISSION#"+ledger+"#"+parent.OperationID)
 	if err := s.ConfirmAdmissionV3(context.Background(), e, parent); err == nil {

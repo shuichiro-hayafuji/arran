@@ -104,3 +104,27 @@ func (s *WithdrawalSession) ConfirmAdmission(ctx context.Context, e restoreevide
 	}
 	return s.store.ConfirmAdmissionV3(ctx, e, p)
 }
+
+// Completion methods are unconnected and use the same held lease as admission.
+func (s *WithdrawalSession) LookupCompletion(ctx context.Context, e restoreevidence.CompletionV4, attempt *restoreevidence.CompletionV4, p restoreevidence.WithdrawalV2, a restoreevidence.AdmissionV3) (evidenceflow.Lookup, error) {
+	if s.Valid(ctx) != nil {
+		return evidenceflow.Unknown, evidenceflow.ErrUnconfirmed
+	}
+	absent, found, err := s.store.LookupCompletionV4(ctx, e, attempt, p, a)
+	if err != nil {
+		return evidenceflow.Unknown, evidenceflow.ErrUnconfirmed
+	}
+	if absent {
+		return evidenceflow.Absent, nil
+	}
+	if found {
+		return evidenceflow.Found, nil
+	}
+	return evidenceflow.Unknown, evidenceflow.ErrUnconfirmed
+}
+func (s *WithdrawalSession) AppendCompletion(ctx context.Context, h restoreevidence.Head, p restoreevidence.WithdrawalV2, a restoreevidence.AdmissionV3, e restoreevidence.CompletionV4) error {
+	if s.Valid(ctx) != nil {
+		return evidenceflow.ErrUnconfirmed
+	}
+	return s.store.AppendCompletionV4(ctx, h, p, a, e)
+}
