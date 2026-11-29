@@ -138,19 +138,32 @@ func TestOwnerFenceCompletionRequiresMatchingStart(t *testing.T) {
 	id, owner := "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
 	start := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	previous := Digest(Entry{LedgerID: id, OwnerID: owner, OperationID: start, Kind: "send_started", PolicyVersion: "v1", Generation: 1})
+	opKey := "OP#" + id + "#" + start
+	eventKey := "EVENT#" + id + "#00000000000000000001"
+	fenceKey := "FENCED#" + id + "#" + start
+	rows := map[string]map[string]types.AttributeValue{
+		opKey:    {"pk": stringValue(opKey), "owner_id": stringValue(owner), "kind": stringValue("send_started"), "policy_version": stringValue("v1"), "generation": numberValue(1), "digest": stringValue(previous)},
+		eventKey: {"pk": stringValue(eventKey), "ledger_id": stringValue(id), "owner_id": stringValue(owner), "operation_id": stringValue(start), "related_operation_id": stringValue(""), "policy_version": stringValue("v1"), "kind": stringValue("send_started"), "generation": numberValue(1), "previous": stringValue(""), "digest": stringValue(previous)},
+		fenceKey: {"pk": stringValue(fenceKey), "owner_id": stringValue(owner), "kind": stringValue("send_started"), "generation": numberValue(1), "digest": stringValue(previous), "format_version": numberValue(1)},
+	}
 	calls := 0
-	s := DynamoStore{LedgerID: id, Table: "fixture", Client: fakeDynamo{write: func(in *dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
+	s := DynamoStore{LedgerID: id, Table: "fixture", Client: fakeDynamo{get: func(in *dynamodb.GetItemInput) (*dynamodb.GetItemOutput, error) {
+		return &dynamodb.GetItemOutput{Item: rows[in.Key["pk"].(*types.AttributeValueMemberS).Value]}, nil
+	}, write: func(in *dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
 		calls++
-		if len(in.TransactItems) != 6 {
+		if len(in.TransactItems) != 8 {
 			t.Fatal("completion must include original five items and state")
 		}
 		check := in.TransactItems[3].ConditionCheck
-		if check == nil || *check.ConditionExpression != "owner_id = :owner AND #kind = :started AND policy_version = :policy" || check.Key["pk"].(*types.AttributeValueMemberS).Value != "OP#"+id+"#"+start || check.ExpressionAttributeValues[":owner"].(*types.AttributeValueMemberS).Value != owner || check.ExpressionAttributeValues[":policy"].(*types.AttributeValueMemberS).Value != "v1" {
+		if check == nil || *check.ConditionExpression != "owner_id = :owner AND #kind = :started AND policy_version = :policy AND #generation = :generation AND digest = :digest" || check.Key["pk"].(*types.AttributeValueMemberS).Value != "OP#"+id+"#"+start || check.ExpressionAttributeValues[":owner"].(*types.AttributeValueMemberS).Value != owner || check.ExpressionAttributeValues[":policy"].(*types.AttributeValueMemberS).Value != "v1" || check.ExpressionAttributeValues[":digest"].(*types.AttributeValueMemberS).Value != previous {
 			t.Fatal("completion is not bound to matching owner and consent version")
 		}
-		state := in.TransactItems[5].Update
+		state := in.TransactItems[6].Update
 		if state == nil || *state.ConditionExpression != "#init = :one AND #withdrawal = :zero AND #pending >= :zero AND attribute_type(#consent, :stringType) AND #pending >= :one" || *state.UpdateExpression != "SET #pending = #pending - :one" {
 			t.Fatal("completion does not condition and decrement pending")
+		}
+		if in.TransactItems[7].ConditionCheck == nil || in.TransactItems[7].ConditionCheck.Key["pk"].(*types.AttributeValueMemberS).Value != fenceKey {
+			t.Fatal("missing parent fence condition")
 		}
 		return nil, errors.New("uncertain response")
 	}}}
@@ -174,9 +187,16 @@ func TestOwnerFenceConsentAndCompletionSequence(t *testing.T) {
 		}
 		return v.Value
 	}
-	client := fakeDynamo{write: func(in *dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
+	client := fakeDynamo{get: func(in *dynamodb.GetItemInput) (*dynamodb.GetItemOutput, error) {
+		return &dynamodb.GetItemOutput{Item: records[str(in.Key, "pk")]}, nil
+	}, write: func(in *dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
 		h := in.TransactItems[0].Update
-		state := in.TransactItems[len(in.TransactItems)-1].Update
+		var state *types.Update
+		for _, item := range in.TransactItems {
+			if item.Update != nil && strings.HasPrefix(str(item.Update.Key, "pk"), "STATE#") {
+				state = item.Update
+			}
+		}
 		if h == nil || state == nil || str(state.Key, "pk") != "STATE#"+id+"#"+owner || str(state.ExpressionAttributeValues, ":stringType") != "S" {
 			t.Fatal("incorrect transaction")
 		}
@@ -186,8 +206,12 @@ func TestOwnerFenceConsentAndCompletionSequence(t *testing.T) {
 		if !consentType || h.ExpressionAttributeValues[":old"].(*types.AttributeValueMemberN).Value != fmt.Sprint(head.Generation) || str(h.ExpressionAttributeValues, ":previous") != head.Digest {
 			return nil, errors.New("state or head unavailable")
 		}
-		for _, item := range in.TransactItems[1 : len(in.TransactItems)-1] {
+		for _, item := range in.TransactItems[1:] {
 			switch {
+			case item.Update != nil:
+				if item.Update != state {
+					t.Fatal("unexpected update")
+				}
 			case item.Put != nil:
 				if records[str(item.Put.Item, "pk")] != nil {
 					return nil, errors.New("duplicate")
@@ -195,8 +219,20 @@ func TestOwnerFenceConsentAndCompletionSequence(t *testing.T) {
 			case item.ConditionCheck != nil:
 				c := item.ConditionCheck
 				old := records[str(c.Key, "pk")]
-				if old == nil || *c.ConditionExpression != "owner_id = :owner AND #kind = :started AND policy_version = :policy" || str(old, "owner_id") != str(c.ExpressionAttributeValues, ":owner") || str(old, "kind") != str(c.ExpressionAttributeValues, ":started") || str(old, "policy_version") != str(c.ExpressionAttributeValues, ":policy") {
-					return nil, errors.New("start mismatch")
+				if old == nil {
+					return nil, errors.New("start missing")
+				}
+				switch *c.ConditionExpression {
+				case "owner_id = :owner AND #kind = :started AND policy_version = :policy AND #generation = :generation AND digest = :digest":
+					if str(old, "owner_id") != str(c.ExpressionAttributeValues, ":owner") || str(old, "kind") != str(c.ExpressionAttributeValues, ":started") || str(old, "policy_version") != str(c.ExpressionAttributeValues, ":policy") || str(old, "digest") != str(c.ExpressionAttributeValues, ":digest") || old["generation"].(*types.AttributeValueMemberN).Value != c.ExpressionAttributeValues[":generation"].(*types.AttributeValueMemberN).Value {
+						return nil, errors.New("start mismatch")
+					}
+				case "owner_id = :owner AND #kind = :kind AND #generation = :generation AND digest = :digest AND format_version = :version":
+					if str(old, "owner_id") != str(c.ExpressionAttributeValues, ":owner") || str(old, "kind") != str(c.ExpressionAttributeValues, ":kind") || str(old, "digest") != str(c.ExpressionAttributeValues, ":digest") || old["generation"].(*types.AttributeValueMemberN).Value != c.ExpressionAttributeValues[":generation"].(*types.AttributeValueMemberN).Value || old["format_version"].(*types.AttributeValueMemberN).Value != c.ExpressionAttributeValues[":version"].(*types.AttributeValueMemberN).Value {
+						return nil, errors.New("fence mismatch")
+					}
+				default:
+					t.Fatal("unknown condition")
 				}
 			default:
 				t.Fatal("invalid item")

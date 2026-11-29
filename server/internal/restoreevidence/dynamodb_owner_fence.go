@@ -2,6 +2,8 @@ package restoreevidence
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
@@ -9,7 +11,7 @@ import (
 
 // AppendOwnerFenced is an unconnected, stricter v1 writer. The owner state
 // must already exist and be established from a complete, authenticated and
-// frozen history. This API never creates or repairs that state. Legacy Append
+// frozen history. This API never creates or repairs that state. Legacy images
 // and direct clients can bypass these conditions; runtime must remain disabled
 // until all writers are fenced and AWS permissions enforce that boundary.
 func (s DynamoStore) AppendOwnerFenced(ctx context.Context, expected Head, e Entry) error {
@@ -21,8 +23,17 @@ func (s DynamoStore) AppendOwnerFenced(ctx context.Context, expected Head, e Ent
 		return ErrUnknown
 	}
 	copyStore := s
-	copyStore.Client = ownerTransactionClient{DynamoAPI: s.Client, update: u}
-	return copyStore.Append(ctx, expected, e)
+	var parent *relatedFence
+	if e.Kind == "send_completed" {
+		start, err := s.ConfirmOperation(ctx, Entry{LedgerID: e.LedgerID, OwnerID: e.OwnerID, OperationID: e.RelatedOperationID, Kind: "send_started", PolicyVersion: e.PolicyVersion})
+		if err != nil || start.Generation >= e.Generation {
+			return ErrUnknown
+		}
+		parent = &relatedFence{owner: e.OwnerID, operation: e.RelatedOperationID, kind: "send_started", generation: start.Generation, digest: start.Digest, version: 1}
+	}
+	copyStore.related = parent
+	copyStore.Client = ownerTransactionClient{DynamoAPI: s.Client, update: u, marker: fenceMarker(s, e.OwnerID, e.OperationID, e.Kind, e.Generation, e.Digest, 1), parent: parent, table: s.Table, ledger: s.LedgerID}
+	return copyStore.appendV1(ctx, expected, e)
 }
 
 // AppendWithdrawalV2OwnerFenced shares the same owner row as v1 sends. It
@@ -33,22 +44,81 @@ func (s DynamoStore) AppendWithdrawalV2OwnerFenced(ctx context.Context, expected
 		return ErrUnknown
 	}
 	copyStore := s
-	copyStore.Client = ownerTransactionClient{DynamoAPI: s.Client, update: u}
-	return copyStore.AppendWithdrawalV2(ctx, expected, e)
+	var parent *relatedFence
+	if e.Kind == "withdrawal_completed" {
+		key := "OP#" + s.LedgerID + "#" + e.RequestOperationID
+		out, readErr := s.Client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &s.Table, Key: pk(key), ConsistentRead: boolptr(true)})
+		if readErr != nil || out == nil {
+			return ErrUnknown
+		}
+		num, ok := out.Item["generation"].(*types.AttributeValueMemberN)
+		if !ok || num == nil {
+			return ErrUnknown
+		}
+		generation, parseErr := strconv.ParseUint(num.Value, 10, 64)
+		if parseErr != nil || generation == 0 || generation >= e.Generation || strconv.FormatUint(generation, 10) != num.Value {
+			return ErrUnknown
+		}
+		record, readErr := s.readMixedEvent(ctx, generation)
+		if readErr != nil || record.Version != 2 || record.V2 == nil || record.V2.Kind != "withdrawal_requested" || record.V2.OwnerID != e.OwnerID || record.V2.OperationID != e.RequestOperationID || record.V2.RequestedAt != e.RequestedAt || s.ConfirmWithdrawalV2(ctx, *record.V2) != nil {
+			return ErrUnknown
+		}
+		if generation+1 == e.Generation && e.Previous != record.V2.Digest {
+			return ErrUnknown
+		}
+		parent = &relatedFence{owner: e.OwnerID, operation: e.RequestOperationID, kind: "withdrawal_requested", generation: generation, digest: record.V2.Digest, version: 2}
+	}
+	copyStore.related = parent
+	copyStore.Client = ownerTransactionClient{DynamoAPI: s.Client, update: u, marker: fenceMarker(s, e.OwnerID, e.OperationID, e.Kind, e.Generation, e.Digest, 2), parent: parent, table: s.Table, ledger: s.LedgerID}
+	return copyStore.appendWithdrawalV2(ctx, expected, e)
 }
 
 type ownerTransactionClient struct {
 	DynamoAPI
-	update *types.Update
+	update        *types.Update
+	marker        *types.Put
+	parent        *relatedFence
+	table, ledger string
+}
+
+type relatedFence struct {
+	owner, operation, kind, digest string
+	generation, version            uint64
 }
 
 func (c ownerTransactionClient) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
-	if c.DynamoAPI == nil || c.update == nil || in == nil {
+	if c.DynamoAPI == nil || c.update == nil || c.marker == nil || in == nil {
 		return nil, ErrUnknown
 	}
 	copyInput := *in
-	copyInput.TransactItems = append(append([]types.TransactWriteItem(nil), in.TransactItems...), types.TransactWriteItem{Update: c.update})
+	copyInput.TransactItems = append(append([]types.TransactWriteItem(nil), in.TransactItems...), types.TransactWriteItem{Put: c.marker}, types.TransactWriteItem{Update: c.update})
+	if c.parent != nil {
+		condition := "owner_id = :owner AND #kind = :kind AND #generation = :generation AND digest = :digest AND format_version = :version"
+		copyInput.TransactItems = append(copyInput.TransactItems, types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{TableName: &c.table, Key: pk("FENCED#" + c.ledger + "#" + c.parent.operation), ConditionExpression: &condition, ExpressionAttributeNames: map[string]string{"#kind": "kind", "#generation": "generation"}, ExpressionAttributeValues: map[string]types.AttributeValue{":owner": stringValue(c.parent.owner), ":kind": stringValue(c.parent.kind), ":generation": numberValue(c.parent.generation), ":digest": stringValue(c.parent.digest), ":version": numberValue(c.parent.version)}}})
+	}
 	return c.DynamoAPI.TransactWriteItems(ctx, &copyInput, opts...)
+}
+
+func fenceMarker(s DynamoStore, owner, operation, kind string, generation uint64, digest string, version uint64) *types.Put {
+	condition := "attribute_not_exists(pk)"
+	return &types.Put{TableName: &s.Table, ConditionExpression: &condition, Item: map[string]types.AttributeValue{"pk": stringValue("FENCED#" + s.LedgerID + "#" + operation), "owner_id": stringValue(owner), "kind": stringValue(kind), "generation": numberValue(generation), "digest": stringValue(digest), "format_version": numberValue(version)}}
+}
+
+func (s DynamoStore) confirmFence(ctx context.Context, owner, operation, kind string, generation uint64, digest string, version uint64) error {
+	if !s.valid() || !validID(owner) || !validID(operation) || generation == 0 || !validDigest(digest) {
+		return ErrUnknown
+	}
+	key := "FENCED#" + s.LedgerID + "#" + operation
+	out, err := s.Client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &s.Table, Key: pk(key), ConsistentRead: boolptr(true)})
+	if err != nil || out == nil || len(out.Item) != 6 || !matchesV2Strings(out.Item, map[string]string{"pk": key, "owner_id": owner, "kind": kind, "digest": digest}) {
+		return ErrUnknown
+	}
+	v, vok := out.Item["format_version"].(*types.AttributeValueMemberN)
+	g, gok := out.Item["generation"].(*types.AttributeValueMemberN)
+	if !vok || v == nil || v.Value != fmt.Sprint(version) || !gok || g == nil || g.Value != fmt.Sprint(generation) {
+		return ErrUnknown
+	}
+	return nil
 }
 
 func (s DynamoStore) ownerUpdate(owner, kind, policy string) (*types.Update, error) {

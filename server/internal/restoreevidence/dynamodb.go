@@ -20,6 +20,7 @@ type DynamoStore struct {
 	Client   DynamoAPI
 	Table    string
 	LedgerID string
+	related  *relatedFence
 }
 
 var ErrUnknown = errors.New("evidence operation not confirmed")
@@ -59,10 +60,10 @@ func (s DynamoStore) ReadHead(ctx context.Context) (Head, error) {
 }
 func boolptr(v bool) *bool { return &v }
 
-// Append atomically creates one immutable event and advances the expected head.
+// appendV1 atomically creates one immutable event and advances the expected head.
 // Every failed or uncertain response is unconfirmed; callers must not proceed
 // with an external side effect or infer that retrying is safe from this error.
-func (s DynamoStore) Append(ctx context.Context, expected Head, e Entry) error {
+func (s DynamoStore) appendV1(ctx context.Context, expected Head, e Entry) error {
 	if !s.valid() || expected.LedgerID != s.LedgerID || e.LedgerID != s.LedgerID || !validID(e.OwnerID) || !validID(e.OperationID) || expected.Generation == ^uint64(0) || e.Generation != expected.Generation+1 || e.Previous != expected.Digest || e.Digest != Digest(e) {
 		return ErrUnknown
 	}
@@ -100,8 +101,16 @@ func (s DynamoStore) Append(ctx context.Context, expected Head, e Entry) error {
 	}
 	if e.Kind == "send_completed" {
 		conditionStart := "owner_id = :owner AND #kind = :started AND policy_version = :policy"
+		names := map[string]string{"#kind": "kind"}
+		values := map[string]types.AttributeValue{":owner": stringValue(e.OwnerID), ":started": stringValue("send_started"), ":policy": stringValue(e.PolicyVersion)}
+		if s.related != nil {
+			conditionStart += " AND #generation = :generation AND digest = :digest"
+			names["#generation"] = "generation"
+			values[":generation"] = numberValue(s.related.generation)
+			values[":digest"] = stringValue(s.related.digest)
+		}
 		items = append(items,
-			types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{TableName: &s.Table, Key: pk("OP#" + s.LedgerID + "#" + e.RelatedOperationID), ConditionExpression: &conditionStart, ExpressionAttributeNames: map[string]string{"#kind": "kind"}, ExpressionAttributeValues: map[string]types.AttributeValue{":owner": stringValue(e.OwnerID), ":started": stringValue("send_started"), ":policy": stringValue(e.PolicyVersion)}}},
+			types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{TableName: &s.Table, Key: pk("OP#" + s.LedgerID + "#" + e.RelatedOperationID), ConditionExpression: &conditionStart, ExpressionAttributeNames: names, ExpressionAttributeValues: values}},
 			types.TransactWriteItem{Put: &types.Put{TableName: &s.Table, ConditionExpression: &conditionEvent, Item: map[string]types.AttributeValue{"pk": stringValue("FINISH#" + s.LedgerID + "#" + e.RelatedOperationID), "owner_id": stringValue(e.OwnerID), "operation_id": stringValue(e.OperationID)}}})
 	}
 	out, err := s.Client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items})
@@ -178,6 +187,14 @@ func (s DynamoStore) ReadEvent(ctx context.Context, generation uint64) (Entry, e
 // from the same ledger. A mismatch, absence, or read failure remains unknown.
 // This alone does not authorize replay or prove that writes are frozen.
 func (s DynamoStore) ConfirmOperation(ctx context.Context, expected Entry) (Entry, error) {
+	event, err := s.confirmOperationRaw(ctx, expected)
+	if err != nil || event.Kind == "withdrawal_requested" || event.Kind == "withdrawal_completed" || s.confirmFence(ctx, event.OwnerID, event.OperationID, event.Kind, event.Generation, event.Digest, 1) != nil {
+		return Entry{}, ErrUnknown
+	}
+	return event, nil
+}
+
+func (s DynamoStore) confirmOperationRaw(ctx context.Context, expected Entry) (Entry, error) {
 	operationID, ownerID := expected.OperationID, expected.OwnerID
 	if !s.valid() || expected.LedgerID != s.LedgerID || !validID(operationID) || !validID(ownerID) || expected.Kind == "" {
 		return Entry{}, ErrUnknown
@@ -224,6 +241,14 @@ const (
 )
 
 func (s DynamoStore) LookupOperation(ctx context.Context, expected Entry) (LookupResult, Entry, error) {
+	result, event, err := s.lookupOperationRaw(ctx, expected)
+	if err != nil || (result == LookupFound && (event.Kind == "withdrawal_requested" || event.Kind == "withdrawal_completed" || s.confirmFence(ctx, event.OwnerID, event.OperationID, event.Kind, event.Generation, event.Digest, 1) != nil)) {
+		return LookupUnknown, Entry{}, ErrUnknown
+	}
+	return result, event, nil
+}
+
+func (s DynamoStore) lookupOperationRaw(ctx context.Context, expected Entry) (LookupResult, Entry, error) {
 	if !s.valid() || expected.LedgerID != s.LedgerID || !validID(expected.OperationID) || !validID(expected.OwnerID) || expected.Kind == "" {
 		return LookupUnknown, Entry{}, ErrUnknown
 	}

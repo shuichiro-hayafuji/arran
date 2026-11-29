@@ -45,12 +45,12 @@ func TestDynamoStrongReadAndConditionalAtomicAppend(t *testing.T) {
 	}
 	e := Entry{LedgerID: id, OwnerID: owner, OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", PolicyVersion: "v1", Generation: 1, Kind: "withdrawal_requested"}
 	e.Digest = Digest(e)
-	if err = s.Append(context.Background(), head, e); err != nil || calls != 1 {
+	if err = s.appendV1(context.Background(), head, e); err != nil || calls != 1 {
 		t.Fatalf("append: %v calls %d", err, calls)
 	}
 	bad := e
 	bad.Generation = 2
-	if err = s.Append(context.Background(), head, bad); err == nil || calls != 1 {
+	if err = s.appendV1(context.Background(), head, bad); err == nil || calls != 1 {
 		t.Fatal("invalid sequence was sent")
 	}
 }
@@ -73,7 +73,7 @@ func TestDynamoUnknownAndMissingFailClosed(t *testing.T) {
 		s := DynamoStore{Client: fakeDynamo{write: func(*dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
 			return test.out, test.err
 		}}, Table: "fixture", LedgerID: id}
-		if err := s.Append(context.Background(), head, e); !errors.Is(err, ErrUnknown) {
+		if err := s.appendV1(context.Background(), head, e); !errors.Is(err, ErrUnknown) {
 			t.Fatalf("uncertain write accepted: %v", err)
 		}
 	}
@@ -152,16 +152,16 @@ func TestDynamoConditionalCompareAndAmbiguousRetry(t *testing.T) {
 	head := Head{LedgerID: id}
 	e := Entry{LedgerID: id, OwnerID: owner, OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", PolicyVersion: "v1", Generation: 1, Kind: "withdrawal_requested"}
 	e.Digest = Digest(e)
-	if err := s.Append(context.Background(), head, e); !errors.Is(err, ErrUnknown) {
+	if err := s.appendV1(context.Background(), head, e); !errors.Is(err, ErrUnknown) {
 		t.Fatal("lost response accepted")
 	}
-	if err := s.Append(context.Background(), head, e); !errors.Is(err, ErrUnknown) {
+	if err := s.appendV1(context.Background(), head, e); !errors.Is(err, ErrUnknown) {
 		t.Fatal("same retry accepted")
 	}
 	alternate := e
 	alternate.Kind = "consent_withdrawn"
 	alternate.Digest = Digest(alternate)
-	if err := s.Append(context.Background(), head, alternate); !errors.Is(err, ErrUnknown) {
+	if err := s.appendV1(context.Background(), head, alternate); !errors.Is(err, ErrUnknown) {
 		t.Fatal("competing append accepted")
 	}
 	if calls != 3 || generation != 1 || digest != e.Digest || len(entries) != 1 {
@@ -186,7 +186,7 @@ func TestDynamoSecondGenerationUsesPreviousDigestAndEventKind(t *testing.T) {
 		}
 		return &dynamodb.TransactWriteItemsOutput{}, nil
 	}}}
-	if err := s.Append(context.Background(), Head{LedgerID: id, Generation: 1, Digest: first.Digest}, second); err != nil || calls != 1 {
+	if err := s.appendV1(context.Background(), Head{LedgerID: id, Generation: 1, Digest: first.Digest}, second); err != nil || calls != 1 {
 		t.Fatalf("second generation: %v calls=%d", err, calls)
 	}
 }
@@ -214,12 +214,12 @@ func TestDynamoOperationIDCannotBeReusedAtNewHead(t *testing.T) {
 	s := DynamoStore{Table: "fixture", LedgerID: id, Client: fake}
 	first := Entry{LedgerID: id, OwnerID: owner, OperationID: op, Generation: 1, Kind: "withdrawal_requested"}
 	first.Digest = Digest(first)
-	if err := s.Append(context.Background(), Head{LedgerID: id}, first); err != nil {
+	if err := s.appendV1(context.Background(), Head{LedgerID: id}, first); err != nil {
 		t.Fatal(err)
 	}
 	second := Entry{LedgerID: id, OwnerID: owner, OperationID: op, Generation: 2, Previous: first.Digest, Kind: "withdrawal_completed"}
 	second.Digest = Digest(second)
-	if err := s.Append(context.Background(), Head{LedgerID: id, Generation: 1, Digest: first.Digest}, second); !errors.Is(err, ErrUnknown) {
+	if err := s.appendV1(context.Background(), Head{LedgerID: id, Generation: 1, Digest: first.Digest}, second); !errors.Is(err, ErrUnknown) {
 		t.Fatal("reused operation was accepted")
 	}
 }
@@ -247,35 +247,35 @@ func TestConfirmOperationChecksOwnerAndEvent(t *testing.T) {
 		}
 	}}
 	s := DynamoStore{Client: f, Table: "fixture", LedgerID: id}
-	if got, err := s.ConfirmOperation(context.Background(), e); err != nil || got != e {
+	if got, err := s.confirmOperationRaw(context.Background(), e); err != nil || got != e {
 		t.Fatalf("confirmation: %+v %v", got, err)
 	}
 	delete(receipt, "kind")
-	if _, err := s.ConfirmOperation(context.Background(), e); err == nil {
+	if _, err := s.confirmOperationRaw(context.Background(), e); err == nil {
 		t.Fatal("missing receipt kind confirmed")
 	}
 	receipt["kind"] = stringValue("send_started")
-	if _, err := s.ConfirmOperation(context.Background(), e); err == nil {
+	if _, err := s.confirmOperationRaw(context.Background(), e); err == nil {
 		t.Fatal("wrong receipt kind confirmed")
 	}
 	receipt["kind"] = stringValue(e.Kind)
 	wrongKind := e
 	wrongKind.Kind = "withdrawal_completed"
-	if _, err := s.ConfirmOperation(context.Background(), wrongKind); err == nil {
+	if _, err := s.confirmOperationRaw(context.Background(), wrongKind); err == nil {
 		t.Fatal("different kind confirmed")
 	}
 	wrongPolicy := e
 	wrongPolicy.PolicyVersion = "different"
-	if _, err := s.ConfirmOperation(context.Background(), wrongPolicy); err == nil {
+	if _, err := s.confirmOperationRaw(context.Background(), wrongPolicy); err == nil {
 		t.Fatal("different policy confirmed")
 	}
 	other := e
 	other.OwnerID = "11111111111111111111111111111111"
-	if _, err := s.ConfirmOperation(context.Background(), other); err == nil {
+	if _, err := s.confirmOperationRaw(context.Background(), other); err == nil {
 		t.Fatal("another owner confirmed operation")
 	}
 	event["kind"] = stringValue("withdrawal_completed")
-	if _, err := s.ConfirmOperation(context.Background(), e); err == nil {
+	if _, err := s.confirmOperationRaw(context.Background(), e); err == nil {
 		t.Fatal("modified event confirmed")
 	}
 }
@@ -307,7 +307,7 @@ func TestIdentifierCaseVariantsRejected(t *testing.T) {
 	s.LedgerID = id
 	e.OperationID = strings.ToUpper(op)
 	e.Digest = Digest(e)
-	if err := s.Append(context.Background(), Head{LedgerID: id}, e); err == nil {
+	if err := s.appendV1(context.Background(), Head{LedgerID: id}, e); err == nil {
 		t.Fatal("case variant append accepted")
 	}
 }
@@ -344,7 +344,7 @@ func TestDynamoSendCompletionChecksStartOwnerAndUniqueFinish(t *testing.T) {
 		return &dynamodb.TransactWriteItemsOutput{}, nil
 	}}
 	s := DynamoStore{Client: f, Table: "fixture", LedgerID: id}
-	if err := s.Append(context.Background(), Head{LedgerID: id, Generation: 1, Digest: prev.Digest}, e); err != nil {
+	if err := s.appendV1(context.Background(), Head{LedgerID: id, Generation: 1, Digest: prev.Digest}, e); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -407,7 +407,7 @@ func TestSendLifecycleWithLostReplyAndCompetingCompletion(t *testing.T) {
 	s := DynamoStore{Client: f, Table: "fixture", LedgerID: id}
 	first := Entry{LedgerID: id, OwnerID: owner, OperationID: start, PolicyVersion: "v1", Generation: 1, Kind: "send_started"}
 	first.Digest = Digest(first)
-	if err := s.Append(context.Background(), Head{LedgerID: id}, first); err != nil {
+	if err := s.appendV1(context.Background(), Head{LedgerID: id}, first); err != nil {
 		t.Fatal(err)
 	}
 	done := Entry{LedgerID: id, OwnerID: owner, OperationID: finish, RelatedOperationID: start, PolicyVersion: "v1", Generation: 2, Kind: "send_completed", Previous: first.Digest}
@@ -415,7 +415,7 @@ func TestSendLifecycleWithLostReplyAndCompetingCompletion(t *testing.T) {
 	wrongPolicy := done
 	wrongPolicy.PolicyVersion = "v2"
 	wrongPolicy.Digest = Digest(wrongPolicy)
-	if err := s.Append(context.Background(), Head{LedgerID: id, Generation: 1, Digest: first.Digest}, wrongPolicy); !errors.Is(err, ErrUnknown) {
+	if err := s.appendV1(context.Background(), Head{LedgerID: id, Generation: 1, Digest: first.Digest}, wrongPolicy); !errors.Is(err, ErrUnknown) {
 		t.Fatal("different start policy accepted")
 	}
 	if generation != 1 || digest != first.Digest {
@@ -424,10 +424,10 @@ func TestSendLifecycleWithLostReplyAndCompetingCompletion(t *testing.T) {
 	if ValidateChain(Head{LedgerID: id, Generation: 2, Digest: wrongPolicy.Digest}, []Entry{first, wrongPolicy}) == nil {
 		t.Fatal("different policy chain accepted")
 	}
-	if err := s.Append(context.Background(), Head{LedgerID: id, Generation: 1, Digest: first.Digest}, done); !errors.Is(err, ErrUnknown) {
+	if err := s.appendV1(context.Background(), Head{LedgerID: id, Generation: 1, Digest: first.Digest}, done); !errors.Is(err, ErrUnknown) {
 		t.Fatal("lost response confirmed")
 	}
-	if got, err := s.ConfirmOperation(context.Background(), done); err != nil || got != done {
+	if got, err := s.confirmOperationRaw(context.Background(), done); err != nil || got != done {
 		t.Fatalf("readback: %+v %v", got, err)
 	}
 	duplicate := done
@@ -435,7 +435,7 @@ func TestSendLifecycleWithLostReplyAndCompetingCompletion(t *testing.T) {
 	duplicate.Generation = 3
 	duplicate.Previous = done.Digest
 	duplicate.Digest = Digest(duplicate)
-	if err := s.Append(context.Background(), Head{LedgerID: id, Generation: 2, Digest: done.Digest}, duplicate); !errors.Is(err, ErrUnknown) {
+	if err := s.appendV1(context.Background(), Head{LedgerID: id, Generation: 2, Digest: done.Digest}, duplicate); !errors.Is(err, ErrUnknown) {
 		t.Fatal("duplicate completion accepted")
 	}
 	if generation != 2 || digest != done.Digest {
@@ -458,16 +458,16 @@ func TestLookupAbsenceIsNotAnErrorOrNilResponse(t *testing.T) {
 		return out, failure
 	}}
 	s := DynamoStore{Client: fake, Table: "fixture", LedgerID: id}
-	if state, _, err := s.LookupOperation(context.Background(), e); state != LookupUnknown || err == nil {
+	if state, _, err := s.lookupOperationRaw(context.Background(), e); state != LookupUnknown || err == nil {
 		t.Fatal("nil response treated as absence")
 	}
 	out = &dynamodb.GetItemOutput{}
 	failure = errors.New("timeout")
-	if state, _, err := s.LookupOperation(context.Background(), e); state != LookupUnknown || err == nil {
+	if state, _, err := s.lookupOperationRaw(context.Background(), e); state != LookupUnknown || err == nil {
 		t.Fatal("failed read treated as absence")
 	}
 	failure = nil
-	if state, _, err := s.LookupOperation(context.Background(), e); state != LookupAbsent || err != nil {
+	if state, _, err := s.lookupOperationRaw(context.Background(), e); state != LookupAbsent || err != nil {
 		t.Fatal("confirmed missing operation not absent")
 	}
 }
@@ -481,7 +481,7 @@ func TestLookupRejectsFirstContradictoryReceipt(t *testing.T) {
 		return &dynamodb.GetItemOutput{Item: map[string]types.AttributeValue{"pk": stringValue("OP#" + id + "#" + e.OperationID), "owner_id": stringValue("11111111111111111111111111111111")}}, nil
 	}}
 	s := DynamoStore{Client: f, Table: "fixture", LedgerID: id}
-	state, _, err := s.LookupOperation(context.Background(), e)
+	state, _, err := s.lookupOperationRaw(context.Background(), e)
 	if state != LookupUnknown || err == nil || calls != 1 {
 		t.Fatal("contradictory first receipt ignored")
 	}

@@ -102,20 +102,28 @@ func TestWithdrawalV2AtomicStorageAndReadback(t *testing.T) {
 	e := WithdrawalV2{Version: 2, LedgerID: ledger, Generation: 1, OwnerID: owner, OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: "withdrawal_requested", RequestedAt: "2026-11-29T01:02:03Z"}
 	e.Digest = WithdrawalV2Digest(e)
 	lost = true
-	if err := s.AppendWithdrawalV2(context.Background(), head, e); !errors.Is(err, ErrUnknown) {
+	if err := s.appendWithdrawalV2(context.Background(), head, e); !errors.Is(err, ErrUnknown) {
 		t.Fatalf("lost response: %v", err)
 	}
-	if err := s.ConfirmWithdrawalV2(context.Background(), e); err != nil {
+	if err := s.confirmWithdrawalV2Raw(context.Background(), e); err != nil {
 		t.Fatalf("readback: %v", err)
+	}
+	if err := s.ConfirmWithdrawalV2(context.Background(), e); !errors.Is(err, ErrUnknown) {
+		t.Fatal("unfenced request confirmed")
+	}
+	fenceKey := "FENCED#" + ledger + "#" + e.OperationID
+	records[fenceKey] = fenceMarker(s, owner, e.OperationID, e.Kind, e.Generation, e.Digest, 2).Item
+	if err := s.ConfirmWithdrawalV2(context.Background(), e); err != nil {
+		t.Fatalf("fenced request: %v", err)
 	}
 	markerKey := "WITHDRAW#" + ledger + "#" + owner
 	marker := records[markerKey]
 	delete(records, markerKey)
-	if err := s.ConfirmWithdrawalV2(context.Background(), e); !errors.Is(err, ErrUnknown) {
+	if err := s.confirmWithdrawalV2Raw(context.Background(), e); !errors.Is(err, ErrUnknown) {
 		t.Fatal("missing request marker accepted")
 	}
 	records[markerKey] = marker
-	if err := s.AppendWithdrawalV2(context.Background(), Head{LedgerID: ledger}, e); !errors.Is(err, ErrUnknown) {
+	if err := s.appendWithdrawalV2(context.Background(), Head{LedgerID: ledger}, e); !errors.Is(err, ErrUnknown) {
 		t.Fatal("retry accepted")
 	}
 	wrong := e
@@ -123,63 +131,71 @@ func TestWithdrawalV2AtomicStorageAndReadback(t *testing.T) {
 	wrong.Previous = head.Digest
 	wrong.OperationID = "cccccccccccccccccccccccccccccccc"
 	wrong.Digest = WithdrawalV2Digest(wrong)
-	if err := s.AppendWithdrawalV2(context.Background(), head, wrong); !errors.Is(err, ErrUnknown) {
+	if err := s.appendWithdrawalV2(context.Background(), head, wrong); !errors.Is(err, ErrUnknown) {
 		t.Fatal("duplicate owner accepted")
 	}
 	wrong.RequestedAt = "2026-11-29T05:00:00Z"
 	wrong.Digest = WithdrawalV2Digest(wrong)
-	if err := s.AppendWithdrawalV2(context.Background(), head, wrong); !errors.Is(err, ErrUnknown) {
+	if err := s.appendWithdrawalV2(context.Background(), head, wrong); !errors.Is(err, ErrUnknown) {
 		t.Fatal("duplicate owner with different timestamp accepted")
 	}
 	done := WithdrawalV2{Version: 2, LedgerID: ledger, Generation: 2, OwnerID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", OperationID: "dddddddddddddddddddddddddddddddd", RequestOperationID: e.OperationID, Kind: "withdrawal_completed", RequestedAt: e.RequestedAt, Previous: head.Digest}
 	done.Digest = WithdrawalV2Digest(done)
-	if err := s.AppendWithdrawalV2(context.Background(), head, done); !errors.Is(err, ErrUnknown) {
+	if err := s.appendWithdrawalV2(context.Background(), head, done); !errors.Is(err, ErrUnknown) {
 		t.Fatal("other owner accepted")
 	}
 	done.OwnerID = owner
 	done.Digest = WithdrawalV2Digest(done)
 	delete(records, markerKey)
-	if err := s.AppendWithdrawalV2(context.Background(), head, done); !errors.Is(err, ErrUnknown) {
+	if err := s.appendWithdrawalV2(context.Background(), head, done); !errors.Is(err, ErrUnknown) {
 		t.Fatal("completion without request marker accepted")
 	}
 	records[markerKey] = marker
 	requestKey := "OP#" + ledger + "#" + e.OperationID
 	request := records[requestKey]
 	delete(records, requestKey)
-	if err := s.AppendWithdrawalV2(context.Background(), head, done); !errors.Is(err, ErrUnknown) {
+	if err := s.appendWithdrawalV2(context.Background(), head, done); !errors.Is(err, ErrUnknown) {
 		t.Fatal("orphan marker accepted")
 	}
 	records[requestKey] = request
 	request["owner_id"] = stringValue("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-	if err := s.AppendWithdrawalV2(context.Background(), head, done); !errors.Is(err, ErrUnknown) {
+	if err := s.appendWithdrawalV2(context.Background(), head, done); !errors.Is(err, ErrUnknown) {
 		t.Fatal("request with mismatched owner accepted")
 	}
 	request["owner_id"] = stringValue(owner)
 	request["generation"] = numberValue(0)
-	if err := s.AppendWithdrawalV2(context.Background(), head, done); !errors.Is(err, ErrUnknown) {
+	if err := s.appendWithdrawalV2(context.Background(), head, done); !errors.Is(err, ErrUnknown) {
 		t.Fatal("zero request generation accepted")
 	}
 	request["generation"] = numberValue(1)
 	request["request_operation_id"] = stringValue("cccccccccccccccccccccccccccccccc")
-	if err := s.AppendWithdrawalV2(context.Background(), head, done); !errors.Is(err, ErrUnknown) {
+	if err := s.appendWithdrawalV2(context.Background(), head, done); !errors.Is(err, ErrUnknown) {
 		t.Fatal("nonempty request reference accepted")
 	}
 	request["request_operation_id"] = stringValue("")
-	if err := s.AppendWithdrawalV2(context.Background(), head, done); err != nil {
+	if err := s.appendWithdrawalV2(context.Background(), head, done); err != nil {
 		t.Fatalf("completion: %v", err)
 	}
-	if err := s.ConfirmWithdrawalV2(context.Background(), done); err != nil {
+	if err := s.confirmWithdrawalV2Raw(context.Background(), done); err != nil {
 		t.Fatalf("completion readback: %v", err)
+	}
+	if err := s.ConfirmWithdrawalV2(context.Background(), done); !errors.Is(err, ErrUnknown) {
+		t.Fatal("unfenced completion confirmed")
+	}
+	doneFenceKey := "FENCED#" + ledger + "#" + done.OperationID
+	records[doneFenceKey] = fenceMarker(s, owner, done.OperationID, done.Kind, done.Generation, done.Digest, 2).Item
+	if err := s.ConfirmWithdrawalV2(context.Background(), done); err != nil {
+		t.Fatalf("fenced completion: %v", err)
 	}
 	finishKey := "FINISH#" + ledger + "#" + e.OperationID
 	finish := records[finishKey]
 	delete(records, finishKey)
-	if err := s.ConfirmWithdrawalV2(context.Background(), done); !errors.Is(err, ErrUnknown) {
+	if err := s.confirmWithdrawalV2Raw(context.Background(), done); !errors.Is(err, ErrUnknown) {
 		t.Fatal("missing completion marker accepted")
 	}
 	records[finishKey] = finish
 	finish["operation_id"] = stringValue("cccccccccccccccccccccccccccccccc")
-	if err := s.ConfirmWithdrawalV2(context.Background(), done); !errors.Is(err, ErrUnknown) {
+	if err := s.confirmWithdrawalV2Raw(context.Background(), done); !errors.Is(err, ErrUnknown) {
 		t.Fatal("mismatched completion marker accepted")
 	}
 	finish["operation_id"] = stringValue(done.OperationID)
@@ -188,7 +204,7 @@ func TestWithdrawalV2AtomicStorageAndReadback(t *testing.T) {
 	repeat.Generation = 3
 	repeat.Previous = head.Digest
 	repeat.Digest = WithdrawalV2Digest(repeat)
-	if err := s.AppendWithdrawalV2(context.Background(), head, repeat); !errors.Is(err, ErrUnknown) {
+	if err := s.appendWithdrawalV2(context.Background(), head, repeat); !errors.Is(err, ErrUnknown) {
 		t.Fatal("duplicate completion accepted")
 	}
 	if calls != 12 || head.Generation != 2 {
@@ -209,17 +225,17 @@ func TestWithdrawalV2RejectsInvalidAndUnknown(t *testing.T) {
 		bad := e
 		edit(&bad)
 		bad.Digest = WithdrawalV2Digest(bad)
-		if err := s.AppendWithdrawalV2(context.Background(), Head{LedgerID: id}, bad); !errors.Is(err, ErrUnknown) {
+		if err := s.appendWithdrawalV2(context.Background(), Head{LedgerID: id}, bad); !errors.Is(err, ErrUnknown) {
 			t.Fatal("invalid input accepted")
 		}
 	}
 	if calls != 0 {
 		t.Fatal("invalid input reached DynamoDB")
 	}
-	if err := s.ConfirmWithdrawalV2(context.Background(), e); !errors.Is(err, ErrUnknown) {
+	if err := s.confirmWithdrawalV2Raw(context.Background(), e); !errors.Is(err, ErrUnknown) {
 		t.Fatal("missing receipt accepted")
 	}
-	if err := s.AppendWithdrawalV2(context.Background(), Head{LedgerID: id}, e); !errors.Is(err, ErrUnknown) || calls != 1 {
+	if err := s.appendWithdrawalV2(context.Background(), Head{LedgerID: id}, e); !errors.Is(err, ErrUnknown) || calls != 1 {
 		t.Fatal("unknown transaction accepted")
 	}
 }

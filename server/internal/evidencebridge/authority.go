@@ -80,5 +80,5 @@ func (a *Authority) Append(ctx context.Context, l evidenceflow.Lease, h restoree
 	if err != nil {
 		return err
 	}
-	return s.store.Append(ctx, h, e)
+	return s.store.AppendOwnerFenced(ctx, h, e)
 }

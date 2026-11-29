@@ -10,10 +10,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 )
 
-// AppendWithdrawalV2 is an unconnected storage candidate. Caller must fence all
+// appendWithdrawalV2 is an unconnected storage candidate. Caller must fence all
 // writers and establish table identity independently. Success is not consent,
 // withdrawal acceptance, or permission to restore a database.
-func (s DynamoStore) AppendWithdrawalV2(ctx context.Context, expected Head, e WithdrawalV2) error {
+func (s DynamoStore) appendWithdrawalV2(ctx context.Context, expected Head, e WithdrawalV2) error {
 	if !s.valid() || !validWithdrawalV2(e) || expected.LedgerID != s.LedgerID || e.LedgerID != s.LedgerID || expected.Generation == ^uint64(0) || e.Generation != expected.Generation+1 || e.Previous != expected.Digest || (expected.Generation == 0 && expected.Digest != "") || (expected.Generation > 0 && !validDigest(expected.Digest)) {
 		return ErrUnknown
 	}
@@ -32,9 +32,16 @@ func (s DynamoStore) AppendWithdrawalV2(ctx context.Context, expected Head, e Wi
 	} else {
 		conditionRequest := "operation_id = :request AND requested_at = :requested"
 		conditionOp := "format_version = :version AND #kind = :kind AND owner_id = :owner AND requested_at = :requested AND request_operation_id = :empty AND generation >= :one AND generation < :generation"
+		opNames := map[string]string{"#kind": "kind"}
+		opValues := map[string]types.AttributeValue{":version": numberValue(2), ":kind": stringValue("withdrawal_requested"), ":owner": stringValue(e.OwnerID), ":requested": stringValue(e.RequestedAt), ":empty": stringValue(""), ":one": numberValue(1), ":generation": numberValue(e.Generation)}
+		if s.related != nil {
+			conditionOp += " AND generation = :parentGeneration AND digest = :parentDigest"
+			opValues[":parentGeneration"] = numberValue(s.related.generation)
+			opValues[":parentDigest"] = stringValue(s.related.digest)
+		}
 		items = append(items,
 			types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{TableName: &s.Table, Key: pk(requestKey), ConditionExpression: &conditionRequest, ExpressionAttributeValues: map[string]types.AttributeValue{":request": stringValue(e.RequestOperationID), ":requested": stringValue(e.RequestedAt)}}},
-			types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{TableName: &s.Table, Key: pk("OP#" + s.LedgerID + "#" + e.RequestOperationID), ConditionExpression: &conditionOp, ExpressionAttributeNames: map[string]string{"#kind": "kind"}, ExpressionAttributeValues: map[string]types.AttributeValue{":version": numberValue(2), ":kind": stringValue("withdrawal_requested"), ":owner": stringValue(e.OwnerID), ":requested": stringValue(e.RequestedAt), ":empty": stringValue(""), ":one": numberValue(1), ":generation": numberValue(e.Generation)}}},
+			types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{TableName: &s.Table, Key: pk("OP#" + s.LedgerID + "#" + e.RequestOperationID), ConditionExpression: &conditionOp, ExpressionAttributeNames: opNames, ExpressionAttributeValues: opValues}},
 			types.TransactWriteItem{Put: &types.Put{TableName: &s.Table, ConditionExpression: &conditionAbsent, Item: map[string]types.AttributeValue{"pk": stringValue("FINISH#" + s.LedgerID + "#" + e.RequestOperationID), "owner_id": stringValue(e.OwnerID), "operation_id": stringValue(e.OperationID)}}})
 	}
 	out, err := s.Client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items})
@@ -66,6 +73,13 @@ func validWithdrawalV2(e WithdrawalV2) bool {
 // generation. A missing receipt is unknown, including after a lost response.
 // This structural read does not prove table identity or the absence of writers.
 func (s DynamoStore) ConfirmWithdrawalV2(ctx context.Context, expected WithdrawalV2) error {
+	if err := s.confirmWithdrawalV2Raw(ctx, expected); err != nil {
+		return ErrUnknown
+	}
+	return s.confirmFence(ctx, expected.OwnerID, expected.OperationID, expected.Kind, expected.Generation, expected.Digest, 2)
+}
+
+func (s DynamoStore) confirmWithdrawalV2Raw(ctx context.Context, expected WithdrawalV2) error {
 	if !s.valid() || !validWithdrawalV2(expected) || expected.LedgerID != s.LedgerID {
 		return ErrUnknown
 	}
@@ -117,6 +131,9 @@ func (s DynamoStore) ConfirmWithdrawalV2(ctx context.Context, expected Withdrawa
 		}
 		requestEvent, readErr := s.readMixedEvent(ctx, generation)
 		if readErr != nil || requestEvent.Version != 2 || requestEvent.V2 == nil || !validWithdrawalV2(*requestEvent.V2) || requestEvent.V2.OperationID != requestID || requestEvent.V2.OwnerID != expected.OwnerID || requestEvent.V2.RequestedAt != expected.RequestedAt || requestEvent.V2.Kind != "withdrawal_requested" || requestEvent.V2.Digest != d.Value || (generation+1 == expected.Generation && expected.Previous != d.Value) {
+			return ErrUnknown
+		}
+		if s.confirmFence(ctx, expected.OwnerID, requestID, "withdrawal_requested", generation, d.Value, 2) != nil {
 			return ErrUnknown
 		}
 		finishKey := "FINISH#" + s.LedgerID + "#" + requestID

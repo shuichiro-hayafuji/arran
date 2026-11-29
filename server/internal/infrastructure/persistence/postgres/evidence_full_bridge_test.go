@@ -16,6 +16,7 @@ import (
 	"github.com/shuichirohayafuji/spendable-today/server/internal/evidencebridge"
 	"github.com/shuichirohayafuji/spendable-today/server/internal/evidenceflow"
 	"github.com/shuichirohayafuji/spendable-today/server/internal/identity"
+	"github.com/shuichirohayafuji/spendable-today/server/internal/restoreevidence"
 )
 
 type bridgeIdentity struct{}
@@ -68,6 +69,15 @@ func (d *bridgeDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWr
 			k := sattr(it.Update.Key["pk"])
 			row := d.rows[k]
 			v := it.Update.ExpressionAttributeValues
+			if strings.HasPrefix(k, "STATE#") {
+				if row == nil || *it.Update.ConditionExpression != "#init = :one AND #withdrawal = :zero AND #pending >= :zero AND attribute_type(#consent, :stringType) AND #pending = :zero" || *it.Update.UpdateExpression != "SET #consent = :policy" || row["initialized"].(*types.AttributeValueMemberN).Value != "1" || row["withdrawal"].(*types.AttributeValueMemberN).Value != "0" || row["pending"].(*types.AttributeValueMemberN).Value != "0" {
+					return nil, errors.New("owner state unavailable")
+				}
+				if _, ok := row["consent_version"].(*types.AttributeValueMemberS); !ok {
+					return nil, errors.New("invalid consent state")
+				}
+				continue
+			}
 			if row == nil || row["generation"].(*types.AttributeValueMemberN).Value != v[":old"].(*types.AttributeValueMemberN).Value || sattr(row["digest"]) != sattr(v[":previous"]) {
 				return nil, errors.New("head changed")
 			}
@@ -99,6 +109,10 @@ func (d *bridgeDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWr
 		if it.Update != nil {
 			k := sattr(it.Update.Key["pk"])
 			v := it.Update.ExpressionAttributeValues
+			if strings.HasPrefix(k, "STATE#") {
+				d.rows[k]["consent_version"] = v[":policy"]
+				continue
+			}
 			d.rows[k]["generation"] = v[":next"]
 			d.rows[k]["digest"] = v[":digest"]
 		}
@@ -123,7 +137,7 @@ func TestEvidenceJournalBridgeEndToEndFake(t *testing.T) {
 		t.Fatal(err)
 	}
 	ledger := "0123456789abcdef0123456789abcdef"
-	in := evidenceIntent{OwnerID: owner, LedgerID: ledger, OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: "withdrawal_requested"}
+	in := evidenceIntent{OwnerID: owner, LedgerID: ledger, OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: "consent_granted", PolicyVersion: "v1"}
 	if _, err = r.prepareEvidenceIntent(ctx, in); err != nil {
 		t.Fatal(err)
 	}
@@ -139,6 +153,10 @@ func TestEvidenceJournalBridgeEndToEndFake(t *testing.T) {
 		t.Fatal(err)
 	}
 	j := evidenceJournal{repo: r}
+	if err = evidenceflow.Resume(ctx, j, bridge, owner, in.OperationID); err == nil || db.writes != 0 {
+		t.Fatal("missing owner state accepted")
+	}
+	db.rows["STATE#"+ledger+"#"+owner] = map[string]types.AttributeValue{"initialized": &types.AttributeValueMemberN{Value: "1"}, "withdrawal": &types.AttributeValueMemberN{Value: "0"}, "pending": &types.AttributeValueMemberN{Value: "0"}, "consent_version": &types.AttributeValueMemberS{Value: ""}}
 	if err = evidenceflow.Resume(ctx, j, bridge, owner, in.OperationID); err == nil || db.writes != 1 {
 		t.Fatal("ambiguous append accepted")
 	}
@@ -151,4 +169,37 @@ func TestEvidenceJournalBridgeEndToEndFake(t *testing.T) {
 	if err != nil || !state.Witnessed || state.Attempt == nil {
 		t.Fatalf("not witnessed: %+v %v", state, err)
 	}
+	// A legacy writer committed an event but lost its response. Having an owner
+	// state now does not establish that the old write updated that state.
+	legacy := evidenceIntent{OwnerID: owner, LedgerID: ledger, OperationID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Kind: "consent_granted", PolicyVersion: "v1"}
+	if _, err := r.prepareEvidenceIntent(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	old := restoreevidence.Entry{LedgerID: ledger, OwnerID: owner, OperationID: legacy.OperationID, Kind: legacy.Kind, PolicyVersion: legacy.PolicyVersion, Generation: 2, Previous: state.Digest}
+	old.Digest = restoreevidence.Digest(old)
+	if err := j.BindAttempt(ctx, evidenceflow.Intent{Expected: old}, old); err != nil {
+		t.Fatal(err)
+	}
+	sv := func(s string) types.AttributeValue { return &types.AttributeValueMemberS{Value: s} }
+	opKey := "OP#" + ledger + "#" + old.OperationID
+	eventKey := "EVENT#" + ledger + "#00000000000000000002"
+	db.rows[opKey] = map[string]types.AttributeValue{"pk": sv(opKey), "owner_id": sv(owner), "kind": sv(old.Kind), "policy_version": sv(old.PolicyVersion), "generation": &types.AttributeValueMemberN{Value: "2"}, "digest": sv(old.Digest)}
+	db.rows[eventKey] = map[string]types.AttributeValue{"pk": sv(eventKey), "ledger_id": sv(ledger), "owner_id": sv(owner), "operation_id": sv(old.OperationID), "related_operation_id": sv(""), "policy_version": sv(old.PolicyVersion), "kind": sv(old.Kind), "generation": &types.AttributeValueMemberN{Value: "2"}, "previous": sv(old.Previous), "digest": sv(old.Digest)}
+	db.rows["HEAD#"+ledger]["generation"] = &types.AttributeValueMemberN{Value: "2"}
+	db.rows["HEAD#"+ledger]["digest"] = sv(old.Digest)
+	ownerKey := "STATE#" + ledger + "#" + owner
+	ownerState := db.rows[ownerKey]
+	for _, present := range []bool{true, false} {
+		if !present {
+			delete(db.rows, ownerKey)
+		}
+		if err := evidenceflow.Resume(ctx, j, bridge, owner, legacy.OperationID); err == nil || db.writes != 1 {
+			t.Fatal("legacy receipt accepted")
+		}
+		got, err := j.Load(ctx, owner, legacy.OperationID)
+		if err != nil || got.Witnessed {
+			t.Fatal("legacy receipt witnessed")
+		}
+	}
+	db.rows[ownerKey] = ownerState
 }
