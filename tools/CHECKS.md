@@ -27,6 +27,7 @@ python3 tools/harness.py check all
 - コマンド未導入や専用DB未設定はBLOCKED。環境制約によるコマンド失敗はFAILとして表示されるため、出力に基づき原因を報告する。
 - server scopeでDBテストがskipされてもPostgreSQL検証済みとは扱わない。専用postgres scopeの成功が必要。
 - `server`・`postgres`・`postgres-roles` は fake authority の結合回帰に `-tags=evidence_test` を明示し、`GOENV=off` と空の `GOFLAGS` で外部・永続設定の build tag を除く。`GOENV=off GOFLAGS='' go test ./...` は tag を付けないため、該当する bridge と PostgreSQL の fake 結合テストを実行しない。製品 build は tag なしで行い、fake 注入入口を含めない。CI の server 検証もこの harness を使う。
+- GitHub Actions の server 検証には、非公開 `arran_agent` の読み取り専用 deploy key を `ARRAN_AGENT_DEPLOY_KEY` repository secret として登録する必要がある。親リポジトリの gitlink が示す Agent の commit を取得する。親リポジトリは現在 public であり、fork からの pull request には repository secret が渡されないため、この検証は認証不足で失敗する。親リポジトリを非公開に変更する場合は、fork からの pull request に secrets を送信する設定を無効のまま維持する。secret の値をログやコードに記録しない。
 - `--dry-run` は実行計画であり成功の証拠ではない。docs scopeの実行でも実在確認のみで、文書内容の正しさは保証しない。
 - 前提: Python 3、Go/gofmt、FVMと固定SDK・取得済みFlutter依存、Node/npmと取得済みinfra依存。自動導入はしない。
 - mobile/packagesは通常mobile scopeの整形対象外。変更時は該当packageをcwdとしてFVMのanalyze/test等を個別に実施し、結果を報告する。

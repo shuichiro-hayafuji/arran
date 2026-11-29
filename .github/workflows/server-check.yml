@@ -10,7 +10,29 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          submodules: recursive
+          persist-credentials: false
+      - name: Resolve the pinned Agent revision
+        id: agent-revision
+        env:
+          AGENT_DEPLOY_KEY: ${{ secrets.ARRAN_AGENT_DEPLOY_KEY }}
+        run: |
+          if [ -z "$AGENT_DEPLOY_KEY" ]; then
+            echo 'ARRAN_AGENT_DEPLOY_KEY is required to read the private Agent repository.' >&2
+            exit 1
+          fi
+          revision="$(git rev-parse HEAD:server/agent)"
+          if ! [[ "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'The Agent submodule revision is invalid.' >&2
+            exit 1
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Checkout pinned Agent
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: shuichiro-hayafuji/arran_agent
+          ref: ${{ steps.agent-revision.outputs.revision }}
+          path: server/agent
+          ssh-key: ${{ secrets.ARRAN_AGENT_DEPLOY_KEY }}
           persist-credentials: false
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
