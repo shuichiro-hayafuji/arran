@@ -128,13 +128,16 @@ func TestAuthorityAndLeaseFailClosed(t *testing.T) {
 	}
 	otherLedger := "11111111111111111111111111111111"
 	yes := true
-	for _, keyName := range []string{"HEAD#" + otherLedger, "EVENT#" + otherLedger + "#00000000000000000001", "OP#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "FINISH#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "WITHDRAW#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "STATE#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "FENCED#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "REVOKED#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} {
+	for _, keyName := range []string{"V5#" + otherLedger + "#HEAD#", "HEAD#" + otherLedger, "EVENT#" + otherLedger + "#00000000000000000001", "OP#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "FINISH#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "WITHDRAW#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "STATE#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "FENCED#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "REVOKED#" + otherLedger + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} {
 		if _, err := client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &c.Table, Key: key(keyName), ConsistentRead: &yes}); err == nil {
 			t.Fatal("other ledger read accepted")
 		}
 		if _, err := client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{Put: &types.Put{TableName: &c.Table, Item: key(keyName)}}}}); err == nil {
 			t.Fatal("other ledger write accepted")
 		}
+	}
+	if !client.permittedKey(key("V5#" + c.LedgerID + "#HEAD#")) {
+		t.Fatal("v5 ledger head not permitted")
 	}
 	if !client.permittedKey(key("WITHDRAW#" + c.LedgerID + "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) {
 		t.Fatal("own withdrawal marker rejected")

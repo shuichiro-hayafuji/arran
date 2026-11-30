@@ -1,0 +1,115 @@
+package restoreevidence
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+)
+
+// maxConsentEpochV5History bounds both append and whole-history validation.
+const maxConsentEpochV5History uint64 = 100000
+
+// ConsentEpochV5 is an unconnected history contract, not an authorization or
+// a proof that the caller's head is current. Only exclusively v5 histories
+// are accepted. Previous formats require a separately verified migration.
+type ConsentEpochV5 struct {
+	Version                                                                 uint32
+	LedgerID, OwnerID, OperationID, RelatedOperationID, Kind, PolicyVersion string
+	Generation, ExpectedEpoch                                               uint64
+	Previous, Digest                                                        string
+}
+
+func ConsentEpochV5Digest(e ConsentEpochV5) string {
+	h := sha256.New()
+	for _, s := range []string{"arran-consent-epoch-v5", e.LedgerID, e.OwnerID, e.OperationID, e.RelatedOperationID, e.Kind, e.PolicyVersion, e.Previous} {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(s)))
+		h.Write(n[:])
+		h.Write([]byte(s))
+	}
+	var n [8]byte
+	for _, v := range []uint64{uint64(e.Version), e.Generation, e.ExpectedEpoch} {
+		binary.BigEndian.PutUint64(n[:], v)
+		h.Write(n[:])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+type consentEpochOwner struct {
+	epoch   uint64
+	policy  string
+	pending uint64
+}
+type consentEpochStart struct {
+	owner, policy string
+	epoch         uint64
+	finished      bool
+}
+
+// ConfirmConsentEpochV5 validates the entire ordered v5 history against head
+// before confirming an exact immutable event. In particular it does not compare
+// the receipt to mutable current owner state, so a later withdrawal is allowed.
+// A verified authority, exclusive writers and an authentic latest head are
+// mandatory external preconditions; this function cannot establish them and
+// must not be used to enable sends, DB changes, restore, or publication.
+func ConfirmConsentEpochV5(head Head, history []ConsentEpochV5, expected ConsentEpochV5) error {
+	bad := errors.New("consent epoch evidence unconfirmed")
+	if !validID(head.LedgerID) || head.Generation == 0 || !validDigest(head.Digest) || uint64(len(history)) != head.Generation || uint64(len(history)) > maxConsentEpochV5History {
+		return bad
+	}
+	owners := map[string]consentEpochOwner{}
+	starts := map[string]consentEpochStart{}
+	operations := map[string]bool{}
+	previous := ""
+	found := false
+	for i, e := range history {
+		if e.Version != 5 || e.LedgerID != head.LedgerID || e.Generation != uint64(i)+1 || !validID(e.OwnerID) || !validID(e.OperationID) || e.Previous != previous || !validDigest(e.Digest) || ConsentEpochV5Digest(e) != e.Digest || operations[e.OperationID] {
+			return bad
+		}
+		operations[e.OperationID] = true
+		o := owners[e.OwnerID]
+		switch e.Kind {
+		case "consent_granted":
+			if e.RelatedOperationID != "" || e.PolicyVersion == "" || o.pending != 0 || e.ExpectedEpoch != o.epoch || o.epoch == ^uint64(0) {
+				return bad
+			}
+			o.epoch++
+			o.policy = e.PolicyVersion
+		case "consent_withdrawn":
+			if e.RelatedOperationID != "" || e.PolicyVersion == "" || e.ExpectedEpoch != o.epoch || o.epoch == ^uint64(0) {
+				return bad
+			}
+			o.epoch++
+			o.policy = ""
+		case "send_started":
+			if e.RelatedOperationID != "" || e.PolicyVersion == "" || e.PolicyVersion != o.policy || e.ExpectedEpoch != o.epoch || o.pending == ^uint64(0) {
+				return bad
+			}
+			o.pending++
+			starts[e.OperationID] = consentEpochStart{owner: e.OwnerID, policy: e.PolicyVersion, epoch: e.ExpectedEpoch}
+		case "send_completed":
+			st, ok := starts[e.RelatedOperationID]
+			if !ok || st.finished || st.owner != e.OwnerID || st.policy != e.PolicyVersion || e.ExpectedEpoch != st.epoch || o.pending == 0 {
+				return bad
+			}
+			st.finished = true
+			starts[e.RelatedOperationID] = st
+			o.pending--
+		default:
+			return bad
+		}
+		owners[e.OwnerID] = o
+		previous = e.Digest
+		if e.OperationID == expected.OperationID {
+			if e != expected {
+				return bad
+			}
+			found = true
+		}
+	}
+	if previous != head.Digest || !found {
+		return bad
+	}
+	return nil
+}
