@@ -137,3 +137,40 @@ func TestConsentEpochV5RejectsSendWithoutMatchingConsentAtCurrentEpoch(t *testin
 		})
 	}
 }
+
+func TestConsentEpochV5ReplayPreservesLastCompletionSlot(t *testing.T) {
+	const ledger = "0123456789abcdef0123456789abcdef"
+	const a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const c = "cccccccccccccccccccccccccccccccc"
+	history := make([]ConsentEpochV5, 0, maxConsentEpochV5History)
+	add := func(owner, kind, related string, epoch uint64) ConsentEpochV5 {
+		generation := uint64(len(history)) + 1
+		e := ConsentEpochV5{Version: 5, LedgerID: ledger, OwnerID: owner, OperationID: fmt.Sprintf("%032x", generation), Kind: kind, PolicyVersion: "v1", RelatedOperationID: related, ExpectedEpoch: epoch, Generation: generation}
+		if len(history) != 0 {
+			e.Previous = history[len(history)-1].Digest
+		}
+		e.Digest = ConsentEpochV5Digest(e)
+		history = append(history, e)
+		return e
+	}
+	add(a, "consent_granted", "", 0)
+	add(b, "consent_granted", "", 0)
+	for epoch := uint64(0); uint64(len(history)) < maxConsentEpochV5History-3; epoch++ {
+		add(c, "consent_withdrawn", "", epoch)
+	}
+	start := add(a, "send_started", "", 1)
+	if err := ConfirmConsentEpochV5(Head{LedgerID: ledger, Generation: start.Generation, Digest: start.Digest}, history, start); err != nil {
+		t.Fatalf("start with a reserved completion slot rejected: %v", err)
+	}
+	blocked := add(b, "send_started", "", 1)
+	if ConfirmConsentEpochV5(Head{LedgerID: ledger, Generation: blocked.Generation, Digest: blocked.Digest}, history, blocked) == nil {
+		t.Fatal("replay accepted a start that consumed another owner's reserved slot")
+	}
+	history = history[:len(history)-1]
+	add(b, "consent_withdrawn", "", 1)
+	last := add(a, "send_completed", start.OperationID, 1)
+	if err := ConfirmConsentEpochV5(Head{LedgerID: ledger, Generation: last.Generation, Digest: last.Digest}, history, last); err != nil {
+		t.Fatalf("replay rejected completion in its reserved slot: %v", err)
+	}
+}

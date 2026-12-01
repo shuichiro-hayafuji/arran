@@ -26,17 +26,34 @@ func consentEpochV5Item(key string, e ConsentEpochV5) map[string]types.Attribute
 
 // AppendConsentEpochV5 is an unconnected candidate. It atomically conditions
 // a v5 head and owner epoch, then inserts immutable full event and OP records.
-// The initial head and owner must already exist. A runtime caller must prove
+// The initial head (with numeric pending_total) and owner must already exist. A runtime caller must prove
 // authenticated identity, authoritative initialization, exclusive writer and
 // IAM boundaries, and atomically fence the lease. This method does none of
 // those and its successful return is not permission to change DB or send.
 func (s DynamoStore) AppendConsentEpochV5(ctx context.Context, head Head, e ConsentEpochV5) error {
-	if !s.valid() || !validConsentEpochV5(e) || head.LedgerID != s.LedgerID || e.LedgerID != s.LedgerID || head.Generation >= maxConsentEpochV5History || e.Generation != head.Generation+1 || e.Previous != head.Digest || (head.Generation == 0 && head.Digest != "") || (head.Generation > 0 && !validDigest(head.Digest)) {
+	if !s.valid() || !validConsentEpochV5(e) || head.LedgerID != s.LedgerID || e.LedgerID != s.LedgerID || e.Generation != head.Generation+1 || e.Previous != head.Digest || (head.Generation == 0 && head.Digest != "") || (head.Generation > 0 && !validDigest(head.Digest)) {
+		return ErrUnknown
+	}
+	minimum, maximum, ok := consentEpochV5PendingBounds(head.Generation, e.Kind)
+	if !ok {
 		return ErrUnknown
 	}
 	absent := "attribute_not_exists(pk)"
-	headCond := "format_version = :version AND #g = :old AND #d = :previous"
+	headCond := "format_version = :version AND #g = :old AND #d = :previous AND #total BETWEEN :minimum AND :maximum"
 	headUpdate := "SET #g = :next, #d = :digest"
+	headValues := map[string]types.AttributeValue{
+		":version": numberValue(5), ":old": numberValue(head.Generation), ":previous": stringValue(head.Digest),
+		":next": numberValue(e.Generation), ":digest": stringValue(e.Digest),
+		":minimum": numberValue(minimum), ":maximum": numberValue(maximum),
+	}
+	switch e.Kind {
+	case "send_started":
+		headUpdate += ", #total = #total + :one"
+		headValues[":one"] = numberValue(1)
+	case "send_completed":
+		headUpdate += ", #total = #total - :one"
+		headValues[":one"] = numberValue(1)
+	}
 	stateCond := "format_version = :version AND owner_id = :owner AND #epoch = :epoch AND #withdrawal = :zero AND #pending >= :zero"
 	stateNames := map[string]string{"#epoch": "consent_epoch", "#withdrawal": "withdrawal", "#pending": "pending"}
 	stateValues := map[string]types.AttributeValue{":version": numberValue(5), ":owner": stringValue(e.OwnerID), ":epoch": numberValue(e.ExpectedEpoch), ":zero": numberValue(0)}
@@ -67,7 +84,7 @@ func (s DynamoStore) AppendConsentEpochV5(ctx context.Context, head Head, e Cons
 		stateUpdate = "SET #pending = #pending - :one"
 	}
 	items := []types.TransactWriteItem{
-		{Update: &types.Update{TableName: &s.Table, Key: pk(consentEpochV5Key(s.LedgerID, "HEAD", "")), ConditionExpression: &headCond, UpdateExpression: &headUpdate, ExpressionAttributeNames: map[string]string{"#g": "generation", "#d": "digest"}, ExpressionAttributeValues: map[string]types.AttributeValue{":version": numberValue(5), ":old": numberValue(head.Generation), ":previous": stringValue(head.Digest), ":next": numberValue(e.Generation), ":digest": stringValue(e.Digest)}}},
+		{Update: &types.Update{TableName: &s.Table, Key: pk(consentEpochV5Key(s.LedgerID, "HEAD", "")), ConditionExpression: &headCond, UpdateExpression: &headUpdate, ExpressionAttributeNames: map[string]string{"#g": "generation", "#d": "digest", "#total": "pending_total"}, ExpressionAttributeValues: headValues}},
 		{Update: &types.Update{TableName: &s.Table, Key: pk(consentEpochV5Key(s.LedgerID, "STATE", e.OwnerID)), ConditionExpression: &stateCond, UpdateExpression: &stateUpdate, ExpressionAttributeNames: stateNames, ExpressionAttributeValues: stateValues}},
 		{Put: &types.Put{TableName: &s.Table, ConditionExpression: &absent, Item: consentEpochV5Item(consentEpochV5Key(s.LedgerID, "EVENT", fmt.Sprintf("%020d", e.Generation)), e)}},
 		{Put: &types.Put{TableName: &s.Table, ConditionExpression: &absent, Item: consentEpochV5Item(consentEpochV5Key(s.LedgerID, "OP", e.OperationID), e)}},

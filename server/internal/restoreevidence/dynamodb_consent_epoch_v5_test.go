@@ -146,16 +146,19 @@ func TestConsentEpochV5StatefulConditions(t *testing.T) {
 	rows := map[string]map[string]types.AttributeValue{}
 	headKey := consentEpochV5Key(ledger, "HEAD", "")
 	stateKey := consentEpochV5Key(ledger, "STATE", owner)
-	rows[headKey] = map[string]types.AttributeValue{"pk": stringValue(headKey), "format_version": numberValue(5), "generation": numberValue(0), "digest": stringValue("")}
+	rows[headKey] = map[string]types.AttributeValue{"pk": stringValue(headKey), "format_version": numberValue(5), "generation": numberValue(0), "digest": stringValue(""), "pending_total": numberValue(0)}
 	rows[stateKey] = map[string]types.AttributeValue{"pk": stringValue(stateKey), "format_version": numberValue(5), "owner_id": stringValue(owner), "consent_epoch": numberValue(0), "consent_version": stringValue(""), "pending": numberValue(0), "withdrawal": numberValue(0)}
 	sv := func(v types.AttributeValue) string {
 		if x, ok := v.(*types.AttributeValueMemberS); ok {
 			return x.Value
 		}
+		return "<invalid string>"
+	}
+	nv := func(v types.AttributeValue) string {
 		if x, ok := v.(*types.AttributeValueMemberN); ok {
 			return x.Value
 		}
-		return "<invalid>"
+		return "<invalid number>"
 	}
 	f := fakeDynamo{get: func(in *dynamodb.GetItemInput) (*dynamodb.GetItemOutput, error) {
 		return &dynamodb.GetItemOutput{Item: rows[sv(in.Key["pk"])]}, nil
@@ -164,18 +167,26 @@ func TestConsentEpochV5StatefulConditions(t *testing.T) {
 		hr, sr := rows[sv(h.Key["pk"])], rows[sv(u.Key["pk"])]
 		hv, uv := h.ExpressionAttributeValues, u.ExpressionAttributeValues
 		reject := func() (*dynamodb.TransactWriteItemsOutput, error) { return nil, errors.New("condition failed") }
-		if sv(hr["format_version"]) != "5" || sv(hr["generation"]) != sv(hv[":old"]) || sv(hr["digest"]) != sv(hv[":previous"]) || sv(sr["format_version"]) != "5" || sv(sr["owner_id"]) != sv(uv[":owner"]) {
+		if nv(hr["format_version"]) != "5" || nv(hr["generation"]) != nv(hv[":old"]) || sv(hr["digest"]) != sv(hv[":previous"]) || nv(sr["format_version"]) != "5" || sv(sr["owner_id"]) != sv(uv[":owner"]) {
 			return reject()
 		}
-		epoch, err := strconv.ParseUint(sv(sr["consent_epoch"]), 10, 64)
+		total, totalErr := strconv.ParseUint(nv(hr["pending_total"]), 10, 64)
+		if strings.Contains(*h.ConditionExpression, "#total BETWEEN :minimum AND :maximum") {
+			minimum, minErr := strconv.ParseUint(nv(hv[":minimum"]), 10, 64)
+			maximum, maxErr := strconv.ParseUint(nv(hv[":maximum"]), 10, 64)
+			if totalErr != nil || minErr != nil || maxErr != nil || total < minimum || total > maximum {
+				return reject()
+			}
+		}
+		epoch, err := strconv.ParseUint(nv(sr["consent_epoch"]), 10, 64)
 		if err != nil {
 			return reject()
 		}
-		want, err := strconv.ParseUint(sv(uv[":epoch"]), 10, 64)
+		want, err := strconv.ParseUint(nv(uv[":epoch"]), 10, 64)
 		if err != nil {
 			return reject()
 		}
-		pending, err := strconv.ParseUint(sv(sr["pending"]), 10, 64)
+		pending, err := strconv.ParseUint(nv(sr["pending"]), 10, 64)
 		if err != nil {
 			return reject()
 		}
@@ -207,7 +218,7 @@ func TestConsentEpochV5StatefulConditions(t *testing.T) {
 						return reject()
 					}
 				} else {
-					if row == nil || sv(row["digest"]) != sv(c.ExpressionAttributeValues[":digest"]) || sv(row["owner_id"]) != sv(c.ExpressionAttributeValues[":owner"]) || sv(row["expected_epoch"]) != sv(c.ExpressionAttributeValues[":epoch"]) {
+					if row == nil || sv(row["digest"]) != sv(c.ExpressionAttributeValues[":digest"]) || sv(row["owner_id"]) != sv(c.ExpressionAttributeValues[":owner"]) || nv(row["expected_epoch"]) != nv(c.ExpressionAttributeValues[":epoch"]) {
 						return reject()
 					}
 				}
@@ -215,6 +226,12 @@ func TestConsentEpochV5StatefulConditions(t *testing.T) {
 		}
 		hr["generation"] = hv[":next"]
 		hr["digest"] = hv[":digest"]
+		switch {
+		case strings.Contains(*h.UpdateExpression, "#total = #total + :one"):
+			hr["pending_total"] = numberValue(total + 1)
+		case strings.Contains(*h.UpdateExpression, "#total = #total - :one"):
+			hr["pending_total"] = numberValue(total - 1)
+		}
 		switch *u.UpdateExpression {
 		case "SET #epoch = :nextEpoch, #consent = :nextConsent":
 			sr["consent_epoch"] = uv[":nextEpoch"]
@@ -237,13 +254,30 @@ func TestConsentEpochV5StatefulConditions(t *testing.T) {
 	seq := 0
 	event := func(kind, policy, related string, epoch uint64) (Head, ConsentEpochV5) {
 		seq++
-		gen, _ := strconv.ParseUint(sv(rows[headKey]["generation"]), 10, 64)
+		gen, _ := strconv.ParseUint(nv(rows[headKey]["generation"]), 10, 64)
 		h := Head{LedgerID: ledger, Generation: gen, Digest: sv(rows[headKey]["digest"])}
 		e := ConsentEpochV5{Version: 5, LedgerID: ledger, OwnerID: owner, OperationID: fmt.Sprintf("%032x", seq), RelatedOperationID: related, Kind: kind, PolicyVersion: policy, ExpectedEpoch: epoch, Generation: gen + 1, Previous: h.Digest}
 		e.Digest = ConsentEpochV5Digest(e)
 		return h, e
 	}
 	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		value types.AttributeValue
+	}{{"missing", nil}, {"string", stringValue("0")}} {
+		t.Run("old head pending total "+tc.name, func(t *testing.T) {
+			if tc.value == nil {
+				delete(rows[headKey], "pending_total")
+			} else {
+				rows[headKey]["pending_total"] = tc.value
+			}
+			t.Cleanup(func() { rows[headKey]["pending_total"] = numberValue(0) })
+			h, e := event("consent_withdrawn", "v1", "", 0)
+			if s.AppendConsentEpochV5(ctx, h, e) == nil || nv(rows[headKey]["generation"]) != "0" || nv(rows[stateKey]["consent_epoch"]) != "0" || rows[consentEpochV5Key(ledger, "OP", e.OperationID)] != nil {
+				t.Fatal("invalid head counter did not stop append")
+			}
+		})
+	}
 	oldHead := "HEAD#" + ledger
 	rows[oldHead] = map[string]types.AttributeValue{"pk": stringValue(oldHead)}
 	h, blocked := event("consent_withdrawn", "v1", "", 0)
@@ -284,21 +318,62 @@ func TestConsentEpochV5StatefulConditions(t *testing.T) {
 		t.Fatal("old send completion rejected")
 	}
 	h, duplicate := event("send_completed", "v2", start.OperationID, 3)
-	if sv(rows[stateKey]["pending"]) != "1" {
+	if nv(rows[stateKey]["pending"]) != "1" {
 		t.Fatal("second send must remain pending")
 	}
 	if s.AppendConsentEpochV5(ctx, h, duplicate) == nil {
 		t.Fatal("duplicate completion accepted while another send is pending")
 	}
-	if sv(rows[stateKey]["pending"]) != "1" || sv(rows[headKey]["generation"]) != fmt.Sprint(h.Generation) || sv(rows[headKey]["digest"]) != h.Digest || rows[consentEpochV5Key(ledger, "OP", duplicate.OperationID)] != nil || s.ConfirmConsentEpochV5Receipt(ctx, done) != nil {
+	if nv(rows[stateKey]["pending"]) != "1" || nv(rows[headKey]["generation"]) != fmt.Sprint(h.Generation) || sv(rows[headKey]["digest"]) != h.Digest || rows[consentEpochV5Key(ledger, "OP", duplicate.OperationID)] != nil || s.ConfirmConsentEpochV5Receipt(ctx, done) != nil {
 		t.Fatal("rejected duplicate changed state or prior receipt")
 	}
 	h, done2 := event("send_completed", "v2", start2.OperationID, 3)
-	if s.AppendConsentEpochV5(ctx, h, done2) != nil || sv(rows[stateKey]["pending"]) != "0" {
+	if s.AppendConsentEpochV5(ctx, h, done2) != nil || nv(rows[stateKey]["pending"]) != "0" {
 		t.Fatal("second send completion failed")
 	}
 	if s.ConfirmConsentEpochV5Receipt(ctx, grant) != nil || s.ConfirmConsentEpochV5Receipt(ctx, done) != nil {
 		t.Fatal("prior receipts lost after later transitions")
+	}
+
+	// Fast-forward the head after setting up the two owners. All unaffected
+	// rows stand for an already verified prefix of the ledger.
+	h, grantAgain := event("consent_granted", "v2", "", 4)
+	if s.AppendConsentEpochV5(ctx, h, grantAgain) != nil {
+		t.Fatal("fresh grant rejected")
+	}
+	secondOwner := "cccccccccccccccccccccccccccccccc"
+	secondKey := consentEpochV5Key(ledger, "STATE", secondOwner)
+	rows[secondKey] = map[string]types.AttributeValue{"pk": stringValue(secondKey), "format_version": numberValue(5), "owner_id": stringValue(secondOwner), "consent_epoch": numberValue(1), "consent_version": stringValue("v2"), "pending": numberValue(0), "withdrawal": numberValue(0)}
+	rows[headKey]["generation"] = numberValue(maxConsentEpochV5History - 3)
+	h, open := event("send_started", "v2", "", 5)
+	if s.AppendConsentEpochV5(ctx, h, open) != nil || nv(rows[headKey]["pending_total"]) != "1" {
+		t.Fatal("start failed to reserve a completion slot")
+	}
+	checkRejected := func(h Head, e ConsentEpochV5) {
+		t.Helper()
+		if s.AppendConsentEpochV5(ctx, h, e) == nil || nv(rows[headKey]["generation"]) != fmt.Sprint(h.Generation) || sv(rows[headKey]["digest"]) != h.Digest || nv(rows[headKey]["pending_total"]) != "1" || nv(rows[secondKey]["pending"]) != "0" || rows[consentEpochV5Key(ledger, "OP", e.OperationID)] != nil {
+			t.Fatal("rejected append changed the ledger or consumed a completion slot")
+		}
+	}
+	h, blockedStart := event("send_started", "v2", "", 1)
+	blockedStart.OwnerID = secondOwner
+	blockedStart.Digest = ConsentEpochV5Digest(blockedStart)
+	checkRejected(h, blockedStart)
+
+	h, lastUnreserved := event("consent_withdrawn", "v2", "", 1)
+	lastUnreserved.OwnerID = secondOwner
+	lastUnreserved.Digest = ConsentEpochV5Digest(lastUnreserved)
+	if s.AppendConsentEpochV5(ctx, h, lastUnreserved) != nil {
+		t.Fatal("last unreserved slot could not be used")
+	}
+	h, blockedWithdraw := event("consent_withdrawn", "v2", "", 2)
+	blockedWithdraw.OwnerID = secondOwner
+	blockedWithdraw.Digest = ConsentEpochV5Digest(blockedWithdraw)
+	checkRejected(h, blockedWithdraw)
+
+	h, last := event("send_completed", "v2", open.OperationID, 5)
+	if s.AppendConsentEpochV5(ctx, h, last) != nil || nv(rows[headKey]["pending_total"]) != "0" || nv(rows[stateKey]["pending"]) != "0" || nv(rows[headKey]["generation"]) != fmt.Sprint(maxConsentEpochV5History) || s.ConfirmConsentEpochV5Receipt(ctx, last) != nil {
+		t.Fatal("reserved slot could not be used to complete the open send")
 	}
 }
 

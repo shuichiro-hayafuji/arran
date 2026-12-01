@@ -36,6 +36,26 @@ func ConsentEpochV5Digest(e ConsentEpochV5) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// consentEpochV5PendingBounds reserves one completion slot for every open
+// send, including sends owned by other users of this ledger.
+func consentEpochV5PendingBounds(generation uint64, kind string) (minimum, maximum uint64, ok bool) {
+	if generation >= maxConsentEpochV5History {
+		return 0, 0, false
+	}
+	remaining := maxConsentEpochV5History - generation
+	switch kind {
+	case "send_started":
+		if remaining < 2 {
+			return 0, 0, false
+		}
+		return 0, remaining - 2, true
+	case "send_completed":
+		return 1, remaining, true
+	default:
+		return 0, remaining - 1, true
+	}
+}
+
 type consentEpochOwner struct {
 	epoch   uint64
 	policy  string
@@ -63,8 +83,13 @@ func ConfirmConsentEpochV5(head Head, history []ConsentEpochV5, expected Consent
 	operations := map[string]bool{}
 	previous := ""
 	found := false
+	var pendingTotal uint64
 	for i, e := range history {
 		if e.Version != 5 || e.LedgerID != head.LedgerID || e.Generation != uint64(i)+1 || !validID(e.OwnerID) || !validID(e.OperationID) || e.Previous != previous || !validDigest(e.Digest) || ConsentEpochV5Digest(e) != e.Digest || operations[e.OperationID] {
+			return bad
+		}
+		minimum, maximum, ok := consentEpochV5PendingBounds(uint64(i), e.Kind)
+		if !ok || pendingTotal < minimum || pendingTotal > maximum {
 			return bad
 		}
 		operations[e.OperationID] = true
@@ -87,6 +112,7 @@ func ConfirmConsentEpochV5(head Head, history []ConsentEpochV5, expected Consent
 				return bad
 			}
 			o.pending++
+			pendingTotal++
 			starts[e.OperationID] = consentEpochStart{owner: e.OwnerID, policy: e.PolicyVersion, epoch: e.ExpectedEpoch}
 		case "send_completed":
 			st, ok := starts[e.RelatedOperationID]
@@ -96,6 +122,7 @@ func ConfirmConsentEpochV5(head Head, history []ConsentEpochV5, expected Consent
 			st.finished = true
 			starts[e.RelatedOperationID] = st
 			o.pending--
+			pendingTotal--
 		default:
 			return bad
 		}
