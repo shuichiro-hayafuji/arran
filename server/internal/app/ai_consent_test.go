@@ -39,6 +39,7 @@ func TestConsentExecutorDistinguishesDenialFromStoreAndSendFailure(t *testing.T)
 	}{
 		{"denied", gateStore{before: identity.ErrConsentRequired}, nil, consultation.ErrConsentRequired, false},
 		{"storage failure", gateStore{before: storeFailure}, nil, consultation.ErrConsentUnavailable, false},
+		{"withdrawal preparing", gateStore{before: identity.ErrWithdrawalPreparing}, nil, identity.ErrWithdrawalPreparing, false},
 		{"send failure", gateStore{}, sendFailure, sendFailure, true},
 		{"completion save failure", gateStore{after: storeFailure}, nil, consultation.ErrAIOutcomeUnknown, true},
 	}

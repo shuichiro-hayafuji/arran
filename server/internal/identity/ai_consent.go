@@ -32,6 +32,7 @@ type AIConsentStatus struct {
 	Description       string `json:"description"`
 	Granted           bool   `json:"granted"`
 	WithdrawalPending bool   `json:"withdrawal_pending"`
+	Generation        int64  `json:"generation"`
 }
 
 type AIConsentReader interface {
@@ -70,6 +71,22 @@ func (g AIConsentGate) Grant(ctx context.Context, version string) error {
 		return ErrConsentRequired
 	}
 	return g.Store.GrantConsent(ctx, userID, version)
+}
+
+type generationConsentStore interface {
+	GrantConsentAtGeneration(context.Context, int64, string, int64) error
+}
+
+func (g AIConsentGate) GrantAtGeneration(ctx context.Context, version string, generation int64) error {
+	userID, err := g.owner(ctx)
+	if err != nil {
+		return err
+	}
+	store, ok := g.Store.(generationConsentStore)
+	if !ok || g.Version == "" || version != g.Version || generation < 0 {
+		return ErrConsentRequired
+	}
+	return store.GrantConsentAtGeneration(ctx, userID, version, generation)
 }
 
 func (g AIConsentGate) Withdraw(ctx context.Context) error {

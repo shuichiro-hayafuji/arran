@@ -116,6 +116,29 @@ func TestResultSaveReportsBlockedMemoryWithoutLosingResult(t *testing.T) {
 	}
 }
 
+func TestResultSavedBeforeWithdrawalPreparationReportsMemoryUnavailable(t *testing.T) {
+	ctx := context.Background()
+	service, repo := testService(t)
+	if _, err := service.PutProfile(ctx, testProfile()); err != nil {
+		t.Fatal(err)
+	}
+	created, err := service.StartConsultation(ctx, "相談", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The memory agent returns the preparation gate after the result has been
+	// persisted; the saved decision must still be returned as successful.
+	service.memoryAgent = consentBlockedMemory{err: identity.ErrWithdrawalPreparing}
+	updated, err := service.UpdateConsultationResult(ctx, created.ID, domain.ConsultationResultUpdate{Status: "skipped"})
+	if err != nil || updated.Status != "skipped" || updated.MemoryExtractionStatus != "consent_unavailable" {
+		t.Fatalf("result %+v %v", updated, err)
+	}
+	stored, err := repo.GetConsultation(ctx, created.ID)
+	if err != nil || stored.Status != "skipped" {
+		t.Fatalf("saved %+v %v", stored, err)
+	}
+}
+
 func TestDetectSubscriptionCandidates(t *testing.T) {
 	transactions := []domain.Transaction{
 		{

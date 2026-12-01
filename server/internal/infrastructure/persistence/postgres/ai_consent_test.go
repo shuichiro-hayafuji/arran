@@ -304,6 +304,13 @@ func verifyAIConsentPostgres(t *testing.T) {
 	if err := gate.Grant(ctx, "v1"); err != nil {
 		t.Fatal(err)
 	}
+	restarted := 0
+	if err := gate.Execute(ctx, func(context.Context) error { restarted++; return nil }); err != nil || restarted != 1 {
+		t.Fatalf("send did not resume after explicit re-consent: calls=%d err=%v", restarted, err)
+	}
+	if !errors.Is(gate.Execute(other, send), identity.ErrConsentRequired) {
+		t.Fatal("re-consent leaked to another user")
+	}
 	if _, err := r.db.DB.Exec(`UPDATE ai_consent_policy SET version='v2' WHERE singleton=TRUE`); err != nil {
 		t.Fatal(err)
 	}

@@ -2,7 +2,10 @@ openapi: 3.0.3
 info:
   title: Spendable Today API
   version: 1.1.0
-  description: 家計データをもとに支出判断を支援するAPI
+  description: |
+    家計データをもとに支出判断を支援するAPI。
+    退会準備が未確定の間は新しい相談や一部の書き込みを 503
+    `withdrawal_preparation_unconfirmed` で保留する。この応答は退会申込の受理を意味しない。
 servers:
   - url: http://localhost:8080
 security:
@@ -15,6 +18,28 @@ tags:
   - name: reviews
   - name: memories
 paths:
+  /withdrawal-request:
+    get:
+      summary: 認証済み本人の退会申し込みの記録を確認する
+      responses:
+        '200':
+          description: requested が true の場合は申し込みが記録済み。退会完了ではない
+          content:
+            application/json:
+              schema: { type: object, required: [requested, accepting], properties: { requested: { type: boolean }, accepting: { type: boolean, description: 申し込み機能が有効か。個別の処理可否や将来の成功は保証しない } } }
+        '401': { description: 認証が必要 }
+        '503': { description: 状態を確認できない }
+    put:
+      summary: 認証済み本人の退会申し込みを記録する。同じ申し込みの再送は安全
+      responses:
+        '200':
+          description: 申し込みを記録済み。退会完了ではない
+          content:
+            application/json:
+              schema: { type: object, required: [requested], properties: { requested: { type: boolean, enum: [true] } } }
+        '401': { description: 認証が必要 }
+        '409': { description: 処理中または結果不明の相談・AI送信により申し込みできない }
+        '503': { description: '結果を確認できない。withdrawal_preparation_unconfirmed は退会準備が未確定であり、受付済みを意味しない' }
   /ai-consent:
     get:
       summary: 認証済み利用者に現在の説明と同意状態を返す
@@ -25,12 +50,13 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [version, description, granted, withdrawal_pending]
+                required: [version, description, granted, withdrawal_pending, generation]
                 properties:
                   version: { type: string }
                   description: { type: string }
                   granted: { type: boolean }
                   withdrawal_pending: { type: boolean }
+                  generation: { type: integer, format: int64, minimum: 0 }
         '401': { description: 認証が必要 }
         '503': { description: 説明が未設定または確認不能 }
     put:
@@ -41,14 +67,15 @@ paths:
           application/json:
             schema:
               type: object
-              required: [version]
+              required: [version, generation]
               properties:
                 version: { type: string }
+                generation: { type: integer, format: int64, minimum: 0 }
       responses:
         '200': { description: 同意を保存 }
         '401': { description: 認証が必要 }
-        '409': { description: 版が古い、または説明が未設定 }
-        '503': { description: 保存結果を確認できない }
+        '409': { description: 'consent_not_granted: 版が古いか説明が未設定、withdrawal_pending: 退会申込処理中' }
+        '503': { description: '保存結果を確認できない。withdrawal_preparation_unconfirmed は退会準備の未確定により同意を保留' }
     delete:
       summary: 外部AI送信の同意を撤回する
       description: 処理中の送信が終了するまで完了を返さない。結果不明の場合は撤回を保留する。
@@ -81,7 +108,7 @@ paths:
         '401': { description: Invalid or expired session }
         '404': { description: Consultation not owned by this user; no acceptance }
         '409': { description: Logical ID payload mismatch or active request }
-        '503': { description: Service stopping; retain the logical ID and query after restart }
+        '503': { description: Service stopping or withdrawal preparation unconfirmed; retain the logical ID and check the result }
         '500': { description: Acceptance could not be confirmed; query using the same ID }
     get:
       tags: [consultations]

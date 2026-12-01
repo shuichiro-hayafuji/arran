@@ -6,7 +6,7 @@ COPY agent/go.mod ./agent/go.mod
 RUN go mod download
 COPY . .
 
-ENV CGO_ENABLED=0
+ENV CGO_ENABLED=0 GOENV=off GOFLAGS=""
 RUN go build -trimpath -ldflags="-s -w" -o /out/spendable-today ./cmd/api
 
 FROM debian:bookworm-slim

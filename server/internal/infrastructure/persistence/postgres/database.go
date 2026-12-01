@@ -37,6 +37,27 @@ var migrations = []struct {
 	{version: 14, file: "014_import_management.sql"},
 	{version: 15, file: "015_import_previews.sql"},
 	{version: 16, file: "016_ai_consent.sql"},
+	{version: 17, file: "017_withdrawal_requests.sql"},
+	{version: 18, file: "018_notification_uncertainty.sql"},
+	{version: 19, file: "019_sync_consultation_reservations.sql"},
+	{version: 20, file: "020_usage_operations.sql"},
+	{version: 21, file: "021_evidence_owner_id.sql"},
+	{version: 22, file: "022_evidence_intents.sql"},
+	{version: 23, file: "023_withdrawal_evidence_v2.sql"},
+	{version: 24, file: "024_withdrawal_v2_attempts.sql"},
+	{version: 25, file: "025_withdrawal_preparation_source.sql"},
+	{version: 26, file: "026_withdrawal_v2_cancellations.sql"},
+	{version: 27, file: "027_withdrawal_admission_candidate.sql"},
+	{version: 28, file: "028_withdrawal_admission_attempts.sql"},
+	{version: 29, file: "029_withdrawal_admission_confirmations.sql"},
+	{version: 30, file: "030_withdrawal_materialization_candidates.sql"},
+	{version: 31, file: "031_withdrawal_completion_candidates.sql"},
+	{version: 32, file: "032_withdrawal_completion_attempts.sql"},
+	{version: 33, file: "033_restore_candidate_runs.sql"},
+	{version: 34, file: "034_consent_withdrawal_candidates.sql"},
+	{version: 35, file: "035_consent_withdrawal_drains.sql"},
+	{version: 36, file: "036_consent_external_intents.sql"},
+	{version: 37, file: "037_ai_consent_generation.sql"},
 }
 
 func openDatabase(ctx context.Context, url string, prepare func(context.Context, *sql.DB) error) (*database, error) {
@@ -105,7 +126,9 @@ func checkSchema(ctx context.Context, db *sql.DB) error {
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {
-	tx, err := db.BeginTx(ctx, nil)
+	// Migrations take relation locks before backfills; READ COMMITTED ensures
+	// each later statement sees writers that committed while the lock waited.
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
