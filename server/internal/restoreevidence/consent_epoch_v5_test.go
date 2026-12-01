@@ -174,3 +174,71 @@ func TestConsentEpochV5ReplayPreservesLastCompletionSlot(t *testing.T) {
 		t.Fatalf("replay rejected completion in its reserved slot: %v", err)
 	}
 }
+
+func TestCheckConsentEpochV5Snapshot(t *testing.T) {
+	const ledger = "0123456789abcdef0123456789abcdef"
+	const a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const c = "cccccccccccccccccccccccccccccccc"
+	var history []ConsentEpochV5
+	add := func(owner, kind, policy, related string, epoch uint64) ConsentEpochV5 {
+		generation := uint64(len(history)) + 1
+		e := ConsentEpochV5{Version: 5, LedgerID: ledger, OwnerID: owner, OperationID: fmt.Sprintf("%032x", generation), Kind: kind, PolicyVersion: policy, RelatedOperationID: related, ExpectedEpoch: epoch, Generation: generation}
+		if len(history) > 0 {
+			e.Previous = history[len(history)-1].Digest
+		}
+		e.Digest = ConsentEpochV5Digest(e)
+		history = append(history, e)
+		return e
+	}
+	add(a, "consent_granted", "v1", "", 0)
+	start := add(a, "send_started", "v1", "", 1)
+	add(a, "consent_withdrawn", "v1", "", 1)
+	add(b, "consent_granted", "v2", "", 0)
+	last := history[len(history)-1]
+	head := Head{LedgerID: ledger, Generation: last.Generation, Digest: last.Digest}
+	ok := ConsentEpochV5Snapshot{
+		Head: head, PendingTotal: 1,
+		Owners: []ConsentEpochV5OwnerState{
+			{OwnerID: b, ConsentVersion: "v2", Epoch: 1},
+			{OwnerID: a, Epoch: 2, Pending: 1},
+		},
+	}
+	if err := CheckConsentEpochV5Snapshot(head, history, ok); err != nil {
+		t.Fatalf("consistent snapshot with a still-open send rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*ConsentEpochV5Snapshot)
+	}{
+		{"different head", func(s *ConsentEpochV5Snapshot) { s.Head.Digest = start.Digest }},
+		{"missing owner", func(s *ConsentEpochV5Snapshot) { s.Owners = s.Owners[:1] }},
+		{"extra owner", func(s *ConsentEpochV5Snapshot) { s.Owners = append(s.Owners, ConsentEpochV5OwnerState{OwnerID: c}) }},
+		{"unknown owner", func(s *ConsentEpochV5Snapshot) { s.Owners[1].OwnerID = c }},
+		{"duplicate owner", func(s *ConsentEpochV5Snapshot) { s.Owners[1] = s.Owners[0] }},
+		{"old consent after withdrawal", func(s *ConsentEpochV5Snapshot) { s.Owners[1].ConsentVersion = "v1" }},
+		{"wrong granted version", func(s *ConsentEpochV5Snapshot) { s.Owners[0].ConsentVersion = "v1" }},
+		{"wrong epoch", func(s *ConsentEpochV5Snapshot) { s.Owners[0].Epoch = 2 }},
+		{"owner counts swapped", func(s *ConsentEpochV5Snapshot) { s.Owners[0].Pending, s.Owners[1].Pending = 1, 0 }},
+		{"wrong aggregate", func(s *ConsentEpochV5Snapshot) { s.PendingTotal = 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := ok
+			s.Owners = append([]ConsentEpochV5OwnerState(nil), ok.Owners...)
+			tc.mutate(&s)
+			if CheckConsentEpochV5Snapshot(head, history, s) == nil {
+				t.Fatal("inconsistent snapshot accepted")
+			}
+		})
+	}
+	if CheckConsentEpochV5Snapshot(head, history[:len(history)-1], ok) == nil {
+		t.Fatal("truncated history accepted")
+	}
+	last = add(a, "send_completed", "v1", start.OperationID, 1)
+	ok.Head = Head{LedgerID: ledger, Generation: last.Generation, Digest: last.Digest}
+	ok.PendingTotal = 0
+	ok.Owners[1].Pending = 0
+	if err := CheckConsentEpochV5Snapshot(ok.Head, history, ok); err != nil {
+		t.Fatalf("snapshot at completed head rejected: %v", err)
+	}
+}

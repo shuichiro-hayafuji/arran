@@ -67,6 +67,8 @@ type consentEpochStart struct {
 	finished      bool
 }
 
+var errConsentEpochUnconfirmed = errors.New("consent epoch evidence unconfirmed")
+
 // ConfirmConsentEpochV5 validates the entire ordered v5 history against head
 // before confirming an exact immutable event. In particular it does not compare
 // the receipt to mutable current owner state, so a later withdrawal is allowed.
@@ -74,42 +76,94 @@ type consentEpochStart struct {
 // mandatory external preconditions; this function cannot establish them and
 // must not be used to enable sends, DB changes, restore, or publication.
 func ConfirmConsentEpochV5(head Head, history []ConsentEpochV5, expected ConsentEpochV5) error {
-	bad := errors.New("consent epoch evidence unconfirmed")
+	if _, _, err := replayConsentEpochV5(head, history); err != nil {
+		return err
+	}
+	for _, e := range history {
+		if e == expected {
+			return nil
+		}
+	}
+	return errConsentEpochUnconfirmed
+}
+
+// ConsentEpochV5OwnerState is a decoded owner row at a specific snapshot head.
+type ConsentEpochV5OwnerState struct {
+	OwnerID, ConsentVersion string
+	Epoch, Pending          uint64
+}
+
+// ConsentEpochV5Snapshot is the caller's complete set of decoded owner rows
+// with the head and total from the same observation.
+type ConsentEpochV5Snapshot struct {
+	Head         Head
+	Owners       []ConsentEpochV5OwnerState
+	PendingTotal uint64
+}
+
+// CheckConsentEpochV5Snapshot compares a decoded snapshot against independently
+// supplied head and replayed v5 history. Every owner must occur in the history
+// and in the snapshot exactly once. The caller must establish the latest
+// head's authenticity, isolate writers, and ensure all fields were present,
+// correctly typed and read at the same head. A matching nonzero pending total
+// still represents unfinished sends. Success is only a consistency check;
+// this does not reconcile PostgreSQL, apply a restore or authorize cutover.
+func CheckConsentEpochV5Snapshot(head Head, history []ConsentEpochV5, snapshot ConsentEpochV5Snapshot) error {
+	if snapshot.Head != head || len(snapshot.Owners) > len(history) {
+		return errConsentEpochUnconfirmed
+	}
+	owners, pendingTotal, err := replayConsentEpochV5(head, history)
+	if err != nil {
+		return err
+	}
+	if len(snapshot.Owners) != len(owners) || snapshot.PendingTotal != pendingTotal {
+		return errConsentEpochUnconfirmed
+	}
+	for _, row := range snapshot.Owners {
+		state, ok := owners[row.OwnerID]
+		if !ok || row.ConsentVersion != state.policy || row.Epoch != state.epoch || row.Pending != state.pending {
+			return errConsentEpochUnconfirmed
+		}
+		delete(owners, row.OwnerID)
+	}
+	return nil
+}
+
+func replayConsentEpochV5(head Head, history []ConsentEpochV5) (map[string]consentEpochOwner, uint64, error) {
 	if !validID(head.LedgerID) || head.Generation == 0 || !validDigest(head.Digest) || uint64(len(history)) != head.Generation || uint64(len(history)) > maxConsentEpochV5History {
-		return bad
+		return nil, 0, errConsentEpochUnconfirmed
 	}
 	owners := map[string]consentEpochOwner{}
 	starts := map[string]consentEpochStart{}
 	operations := map[string]bool{}
 	previous := ""
-	found := false
 	var pendingTotal uint64
 	for i, e := range history {
 		if e.Version != 5 || e.LedgerID != head.LedgerID || e.Generation != uint64(i)+1 || !validID(e.OwnerID) || !validID(e.OperationID) || e.Previous != previous || !validDigest(e.Digest) || ConsentEpochV5Digest(e) != e.Digest || operations[e.OperationID] {
-			return bad
+			return nil, 0, errConsentEpochUnconfirmed
 		}
 		minimum, maximum, ok := consentEpochV5PendingBounds(uint64(i), e.Kind)
 		if !ok || pendingTotal < minimum || pendingTotal > maximum {
-			return bad
+			return nil, 0, errConsentEpochUnconfirmed
 		}
 		operations[e.OperationID] = true
 		o := owners[e.OwnerID]
 		switch e.Kind {
 		case "consent_granted":
 			if e.RelatedOperationID != "" || e.PolicyVersion == "" || o.pending != 0 || e.ExpectedEpoch != o.epoch || o.epoch == ^uint64(0) {
-				return bad
+				return nil, 0, errConsentEpochUnconfirmed
 			}
 			o.epoch++
 			o.policy = e.PolicyVersion
 		case "consent_withdrawn":
 			if e.RelatedOperationID != "" || e.PolicyVersion == "" || e.ExpectedEpoch != o.epoch || o.epoch == ^uint64(0) {
-				return bad
+				return nil, 0, errConsentEpochUnconfirmed
 			}
 			o.epoch++
 			o.policy = ""
 		case "send_started":
 			if e.RelatedOperationID != "" || e.PolicyVersion == "" || e.PolicyVersion != o.policy || e.ExpectedEpoch != o.epoch || o.pending == ^uint64(0) {
-				return bad
+				return nil, 0, errConsentEpochUnconfirmed
 			}
 			o.pending++
 			pendingTotal++
@@ -117,26 +171,20 @@ func ConfirmConsentEpochV5(head Head, history []ConsentEpochV5, expected Consent
 		case "send_completed":
 			st, ok := starts[e.RelatedOperationID]
 			if !ok || st.finished || st.owner != e.OwnerID || st.policy != e.PolicyVersion || e.ExpectedEpoch != st.epoch || o.pending == 0 {
-				return bad
+				return nil, 0, errConsentEpochUnconfirmed
 			}
 			st.finished = true
 			starts[e.RelatedOperationID] = st
 			o.pending--
 			pendingTotal--
 		default:
-			return bad
+			return nil, 0, errConsentEpochUnconfirmed
 		}
 		owners[e.OwnerID] = o
 		previous = e.Digest
-		if e.OperationID == expected.OperationID {
-			if e != expected {
-				return bad
-			}
-			found = true
-		}
 	}
-	if previous != head.Digest || !found {
-		return bad
+	if previous != head.Digest {
+		return nil, 0, errConsentEpochUnconfirmed
 	}
-	return nil
+	return owners, pendingTotal, nil
 }
