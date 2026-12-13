@@ -19,13 +19,19 @@ class _WithdrawalRequestCardState extends ConsumerState<WithdrawalRequestCard> {
   String? error;
 
   Future<void> submit() async {
+    if (busy ||
+        accepted ||
+        ref.read(withdrawalRequestProvider).asData?.value.canSubmit != true)
+      return;
     final generation = authSession.generation;
+    setState(() => busy = true);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('退会を申し込む'),
+        scrollable: true,
+        title: const Text('退会とデータ削除を申し込む'),
         content: const Text(
-          '申し込み後は新しい相談と外部AIへの送信ができません。毎日日本時間0時のバッチで退会を処理します。処理できない場合は完了せず再試行します。相談履歴・取引データは保持します。',
+          'アカウントと、相談履歴や取引データを含む関連データの削除を申し込みます。削除したデータは元に戻せません。申し込みますか？',
         ),
         actions: [
           TextButton(
@@ -39,12 +45,14 @@ class _WithdrawalRequestCardState extends ConsumerState<WithdrawalRequestCard> {
         ],
       ),
     );
-    if (confirmed != true || !mounted || generation != authSession.generation)
+    if (!mounted) return;
+    if (confirmed != true ||
+        generation != authSession.generation ||
+        ref.read(withdrawalRequestProvider).asData?.value.canSubmit != true) {
+      setState(() => busy = false);
       return;
-    setState(() {
-      busy = true;
-      error = null;
-    });
+    }
+    setState(() => error = null);
     try {
       await ref.read(withdrawalRequestRepositoryProvider).submit(generation);
       if (mounted && generation == authSession.generation) {
@@ -54,7 +62,7 @@ class _WithdrawalRequestCardState extends ConsumerState<WithdrawalRequestCard> {
       if (mounted && generation == authSession.generation) {
         setState(
           () => error = e.statusCode == 409
-              ? '現在の状態では退会を申し込めません。処理中の相談や再有効化済みの会員についてはお問い合わせください。'
+              ? '現在の状態では退会とデータ削除を申し込めません。お問い合わせください。'
               : '申し込み結果を確認できません。状態を再確認してください。',
         );
       }
@@ -78,11 +86,13 @@ class _WithdrawalRequestCardState extends ConsumerState<WithdrawalRequestCard> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('退会', style: Theme.of(context).textTheme.titleMedium),
+            Text('退会とデータ削除', style: Theme.of(context).textTheme.titleMedium),
             const SizedBox(height: 8),
             const Text(
-              '申し込み後は新しい相談と外部AIへの送信を停止します。日本時間0時のバッチで会員を無効化します。相談履歴・取引データは保持します。障害時は完了を保留し再試行します。退会完了後の再入会・再申し込みには対応していません。お問い合わせ: spendablepartner@gmail.com',
+              '退会と同時に、アカウントと相談履歴、取引データなどの削除を申し込みます。受付後は新しい相談と外部AIへの送信を停止します。削除したデータは元に戻せません。',
             ),
+            const Text('お問い合わせ'),
+            const SelectableText('spendablepartner@gmail.com'),
             if (error != null && state.value?.requested != true) Text(error!),
             state.when(
               loading: () => const CircularProgressIndicator(),
@@ -100,16 +110,24 @@ class _WithdrawalRequestCardState extends ConsumerState<WithdrawalRequestCard> {
                   ),
                 ],
               ),
-              data: (status) => !status.requested && accepted
-                  ? const Text('申し込みの応答を受信しましたが、現在の状態と一致しません。お問い合わせください。')
-                  : status.requested
-                  ? const Text('申し込みを受け付けました。退会の完了はまだ確認できません。')
-                  : !status.accepting
-                  ? const Text('現在、退会の申し込みを受け付けていません。お問い合わせください。')
-                  : FilledButton(
-                      onPressed: busy ? null : submit,
-                      child: const Text('退会を申し込む'),
-                    ),
+              data: (status) {
+                if (status.deletionRequested) {
+                  return const Text('退会とデータ削除の申し込みを受け付けました。削除の完了はまだ確認できません。');
+                }
+                if (accepted) {
+                  return const Text('申し込みの応答を受信しましたが、現在の状態と一致しません。お問い合わせください。');
+                }
+                if (status.requested) {
+                  return const Text('退会は申し込み済みです。データ削除の受付は確認できません。お問い合わせください。');
+                }
+                if (!status.canSubmit) {
+                  return const Text('現在、退会とデータ削除の申し込みを受け付けていません。お問い合わせください。');
+                }
+                return FilledButton(
+                  onPressed: busy ? null : submit,
+                  child: const Text('退会とデータ削除を申し込む'),
+                );
+              },
             ),
           ],
         ),

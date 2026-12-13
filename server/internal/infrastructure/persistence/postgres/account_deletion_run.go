@@ -1,0 +1,183 @@
+package postgres
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"regexp"
+	"strings"
+)
+
+// Explicit allowlist: an unreviewed migration must not silently leave a copy.
+const deletionTables = "account_deletion_binding,admin_notifications,ai_consent_inflight," +
+	"ai_consent_policy,ai_consent_policy_lock,ai_consent_policy_versions," +
+	"ai_usage_operations,ai_user_consents,auth_attempts," +
+	"auth_sessions,chat_purchase_schedule,chat_requests," +
+	"chat_states,chat_threads,consent_external_intents," +
+	"consent_withdrawal_candidates,consent_withdrawal_drains,consultation_messages," +
+	"consultations,csv_financial_items,csv_financial_receipts," +
+	"csv_identity_aliases,csv_identity_file_rows,csv_import_batches," +
+	"csv_import_evidence,csv_import_previews,csv_mutations," +
+	"evidence_intents,evidence_operation_namespace,llm_model_prices," +
+	"llm_usage,memories,merchant_rules," +
+	"monthly_consultation_usage,monthly_operating_costs,monthly_reviews," +
+	"profiles,purchase_csv_decisions,purchase_csv_receipts," +
+	"restore_candidate_runs,schema_migrations,service_settings," +
+	"sync_consultation_reservations,transaction_change_events,transactions," +
+	"user_consultation_limits,users,withdrawal_admission_attempts," +
+	"withdrawal_admission_candidates,withdrawal_admission_confirmations,withdrawal_batch_health," +
+	"withdrawal_completion_attempts,withdrawal_completion_candidates,withdrawal_materialization_candidates," +
+	"withdrawal_requests,withdrawal_v2_cancellations"
+
+func deletionPrefix(owners []string) string {
+	if len(owners) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for _, owner := range owners {
+		h.Write([]byte(owner))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ReconcileAccountDeletions runs only against a drained database. A committed
+// journal entry is irrevocable even if the target commit is lost. The next
+// run first replays every entry, including ones newer than the backup.
+func ReconcileAccountDeletions(ctx context.Context, targetURL, ledgerURL, name, ledgerID, expectedHead, token string, replay bool) error {
+	if !regexp.MustCompile("^[a-z][a-z0-9_]{0,62}$").MatchString(name) || strings.HasPrefix(name, "arran_restore_") != replay || !regexp.MustCompile("^[0-9a-f]{32}$").MatchString(ledgerID) {
+		return errUnsafeErasure
+	}
+	if targetURL == "" || ledgerURL == "" || targetURL == ledgerURL {
+		return errUnsafeErasure
+	}
+	db, err := sql.Open("pgx", targetURL)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	ledger, err := sql.Open("pgx", ledgerURL)
+	if err != nil {
+		return err
+	}
+	defer ledger.Close()
+	j, err := openDeletionJournal(ctx, ledger, ledgerID)
+	if err != nil {
+		return err
+	}
+	defer j.close()
+	if replay && expectedHead != j.digest {
+		return errUnsafeErasure
+	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `SET LOCAL search_path=public,pg_temp; SET LOCAL row_security=off; SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='3s'`); err != nil {
+		return err
+	}
+	if replay {
+		var matches bool
+		if !deletionJournalID.MatchString(token) || tx.QueryRowContext(ctx, "SELECT current_setting('arran.restore_token',true)=$1", token).Scan(&matches) != nil || !matches {
+			return errUnsafeErasure
+		}
+	}
+	if err = checkDeletionIsolation(ctx, tx, name); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "LOCK TABLE "+deletionTables+" IN ACCESS EXCLUSIVE MODE NOWAIT"); err != nil {
+		return err
+	}
+	n, err := appliedPrefix(ctx, tx)
+	if err != nil || n != 39 {
+		return errUnsafeErasure
+	}
+	var prefix int
+	var digest string
+	if err = tx.QueryRowContext(ctx, "SELECT applied_count,applied_digest FROM account_deletion_binding WHERE singleton AND ledger_id=$1 FOR UPDATE", ledgerID).Scan(&prefix, &digest); err != nil {
+		return err
+	}
+	if prefix < 0 || prefix > len(j.owners) || deletionPrefix(j.owners[:prefix]) != digest {
+		return errUnsafeErasure
+	}
+	if err = checkErasureEffects(ctx, tx); err != nil {
+		return err
+	}
+	for _, owner := range j.owners {
+		if err = eraseAccountRows(ctx, tx, owner, true); err != nil {
+			return err
+		}
+	}
+	if !replay {
+		rows, e := tx.QueryContext(ctx, `SELECT u.evidence_owner_id FROM withdrawal_requests w JOIN users u ON u.id=w.user_id
+    WHERE w.deletion_requested AND w.completed_at IS NULL
+    AND w.requested_at < date_trunc('day',CURRENT_TIMESTAMP,'Asia/Tokyo')
+    ORDER BY u.evidence_owner_id`)
+		if e != nil {
+			return e
+		}
+		var pending []string
+		for rows.Next() {
+			var id string
+			if e = rows.Scan(&id); e != nil {
+				rows.Close()
+				return e
+			}
+			pending = append(pending, id)
+		}
+		rows.Close()
+		if e = rows.Err(); e != nil {
+			return e
+		}
+		for _, owner := range pending {
+			if err = eraseAccountRows(ctx, tx, owner, false); err != nil {
+				return err
+			}
+		}
+		// The primary transaction is still reversible. Do not commit the target
+		// until the independent journal has committed and verified its own write.
+		if len(pending) > 0 {
+			if err = j.append(ctx, pending); err != nil {
+				return err
+			}
+		}
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE account_deletion_binding SET applied_count=$1,applied_digest=$2 WHERE singleton AND ledger_id=$3`, len(j.owners), deletionPrefix(j.owners), ledgerID)
+	if err != nil {
+		return err
+	}
+	if n, e := result.RowsAffected(); e != nil || n != 1 {
+		return errUnsafeErasure
+	}
+	if err = checkDeletionIsolation(ctx, tx, name); err != nil {
+		return err
+	}
+	if err = j.valid(ctx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func checkDeletionIsolation(ctx context.Context, tx *sql.Tx, name string) error {
+	var ok bool
+	if _, err := tx.ExecContext(ctx, "SELECT pg_stat_clear_snapshot()"); err != nil {
+		return err
+	}
+	err := tx.QueryRowContext(ctx, `SELECT current_database()=$1 AND current_schema()='public'
+ AND NOT has_database_privilege('arran_runtime',current_database(),'CONNECT')
+ AND NOT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND backend_type='client backend')
+ AND NOT EXISTS(SELECT FROM pg_prepared_xacts WHERE database=current_database())
+ AND (SELECT string_agg(c.relname,',' ORDER BY c.relname COLLATE "C") FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname='public' AND c.relkind='r' AND c.relpersistence='p')=$2
+ AND NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_'
+ AND c.relkind IN ('r','p','f','m') AND (n.nspname<>'public' OR c.relkind<>'r' OR c.relpersistence<>'p'))`, name, deletionTables).Scan(&ok)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errUnsafeErasure
+	}
+	return nil
+}

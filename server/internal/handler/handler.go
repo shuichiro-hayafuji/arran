@@ -54,7 +54,10 @@ func newHandlerConfig(apiApplication *application.Application, gate ConsentServi
 	mux.HandleFunc("GET /health", handler.health)
 	mux.HandleFunc("GET /healthz", handler.health)
 	mux.HandleFunc("GET /withdrawal-request", handler.getWithdrawalRequest)
-	mux.HandleFunc("PUT /withdrawal-request", handler.putWithdrawalRequest)
+	mux.HandleFunc("PUT /withdrawal-request", func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "旧バージョンからは退会を申し込めません。")
+	})
+	mux.HandleFunc("PUT /account-deletion-request", handler.putAccountDeletionRequest)
 	mux.HandleFunc("GET /ai-consent", handler.getAIConsent)
 	mux.HandleFunc("PUT /ai-consent", handler.grantAIConsent)
 	mux.HandleFunc("DELETE /ai-consent", handler.withdrawAIConsent)

@@ -26,19 +26,33 @@ paths:
           description: requested が true の場合は申し込みが記録済み。退会完了ではない
           content:
             application/json:
-              schema: { type: object, required: [requested, accepting], properties: { requested: { type: boolean }, accepting: { type: boolean, description: 申し込み機能が有効か。個別の処理可否や将来の成功は保証しない } } }
+              schema:
+                type: object
+                required: [requested, accepting, deletion_requested, deletion_supported]
+                properties:
+                  requested: { type: boolean, description: 旧方式を含む退会申込の有無 }
+                  accepting: { type: boolean, description: 受付が有効か }
+                  deletion_requested: { type: boolean, description: アカウントと関連データの削除も申し込んだか。削除完了を示す値ではない }
+                  deletion_supported: { type: boolean, description: 削除を伴う申込に対応しているか。未設定の旧版では申し込まない }
         '401': { description: 認証が必要 }
         '503': { description: 状態を確認できない }
     put:
-      summary: 認証済み本人の退会申し込みを記録する。同じ申し込みの再送は安全
+      deprecated: true
+      summary: 旧方式の退会申込は受け付けない
+      responses:
+        '401': { description: 認証が必要 }
+        '503': { description: 旧方式では申込不可 }
+  /account-deletion-request:
+    put:
+      summary: 認証済み本人の退会とアカウント・関連データの削除を同時に申し込む。現在は受付停止中
       responses:
         '200':
           description: 申し込みを記録済み。退会完了ではない
           content:
             application/json:
-              schema: { type: object, required: [requested], properties: { requested: { type: boolean, enum: [true] } } }
+              schema: { type: object, required: [requested, deletion_requested], properties: { requested: { type: boolean, enum: [true] }, deletion_requested: { type: boolean, enum: [true] } } }
         '401': { description: 認証が必要 }
-        '409': { description: 処理中または結果不明の相談・AI送信により申し込みできない }
+        '409': { description: 旧方式での申込済み、または処理中・結果不明の相談やAI送信のため申込不可 }
         '503': { description: '結果を確認できない。withdrawal_preparation_unconfirmed は退会準備が未確定であり、受付済みを意味しない' }
   /ai-consent:
     get:

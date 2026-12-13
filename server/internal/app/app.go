@@ -36,6 +36,9 @@ type App struct {
 // drained by the batch and restored account status is reconciled safely.
 const withdrawalRuntimeReady = false
 
+// Independent of the legacy deactivation batch. No deletion executor is connected.
+const accountDeletionRuntimeReady = false
+
 // Migrate runs the release migration with only the one-off process credentials.
 func Migrate(ctx context.Context, cfg config.Config) error {
 	return postgres.MigrateURL(ctx, cfg.DatabaseURL)
@@ -80,7 +83,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	return &App{
 		Server: &http.Server{
 			Addr:              cfg.APIAddr,
-			Handler:           auth.New(repo).Wrap(handler.NewWithServices(apiApplication, consentService{consentGate}, withdrawalRequestService{repository: repo, enabled: cfg.WithdrawalBatchEnabled && withdrawalRuntimeReady})),
+			Handler:           auth.New(repo).Wrap(handler.NewWithServices(apiApplication, consentService{consentGate}, withdrawalRequestService{repository: repo, enabled: cfg.WithdrawalBatchEnabled && withdrawalRuntimeReady && accountDeletionRuntimeReady})),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       30 * time.Second,
 			WriteTimeout:      30 * time.Second,
@@ -173,22 +176,22 @@ func (c consentService) Withdraw(ctx context.Context) error { return c.gate.With
 // withdrawalRequestService binds all operations to the authenticated session.
 type withdrawalRequestService struct {
 	repository interface {
-		WithdrawalRequested(context.Context, int64) (bool, error)
-		RequestWithdrawal(context.Context, int64) error
+		WithdrawalStatus(context.Context, int64) (bool, bool, error)
+		RequestAccountDeletion(context.Context, int64) error
 	}
 	enabled bool
 }
 
 func (s withdrawalRequestService) WithdrawalAcceptanceEnabled() bool { return s.enabled }
 
-func (s withdrawalRequestService) WithdrawalRequested(ctx context.Context) (bool, error) {
+func (s withdrawalRequestService) WithdrawalStatus(ctx context.Context) (bool, bool, error) {
 	userID := identity.UserID(ctx)
 	if userID <= 0 {
-		return false, errors.New("authenticated user required")
+		return false, false, errors.New("authenticated user required")
 	}
-	return s.repository.WithdrawalRequested(ctx, userID)
+	return s.repository.WithdrawalStatus(ctx, userID)
 }
-func (s withdrawalRequestService) RequestWithdrawal(ctx context.Context) error {
+func (s withdrawalRequestService) RequestAccountDeletion(ctx context.Context) error {
 	userID := identity.UserID(ctx)
 	if userID <= 0 {
 		return errors.New("authenticated user required")
@@ -196,7 +199,7 @@ func (s withdrawalRequestService) RequestWithdrawal(ctx context.Context) error {
 	if !s.enabled {
 		return errors.New("withdrawal batch unavailable")
 	}
-	err := s.repository.RequestWithdrawal(ctx, userID)
+	err := s.repository.RequestAccountDeletion(ctx, userID)
 	if errors.Is(err, identity.ErrWithdrawalBlocked) {
 		return consultation.ErrRequestBusy
 	}

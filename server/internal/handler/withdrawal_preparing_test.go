@@ -29,7 +29,7 @@ func TestWithdrawalPreparingHTTPIsUnconfirmed(t *testing.T) {
 	store := &withdrawalFake{records: map[int64]bool{}, requestErr: identity.ErrWithdrawalPreparing}
 	h = NewWithServices(nil, nil, store)
 	w = httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPut, "/withdrawal-request", nil)
+	req := httptest.NewRequest(http.MethodPut, "/account-deletion-request", nil)
 	req = req.WithContext(identity.WithUser(req.Context(), 701))
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"error":"withdrawal_preparation_unconfirmed"`) || strings.Contains(w.Body.String(), `"requested":true`) {

@@ -49,6 +49,12 @@ class RestoreWorkflowTest(unittest.TestCase):
             path = self.bin / name
             path.write_text(content)
             path.chmod(0o755)
+        replay = self.root / "account-deletion"
+        replay.write_text("""#!/bin/bash
+[[ $1 == replay && $2 == arran_restore_fixture && $ARRAN_DELETION_RESTORE_TOKEN =~ ^[0-9a-f]{32}$ ]] || exit 1
+[[ $FAIL_STAGE != replay ]]
+""")
+        replay.chmod(0o755)
         self.env = dict(os.environ, TEST_ROOT=str(self.root), PATH=str(self.bin)+":"+os.environ["PATH"])
 
     def run_restore(self, fail_stage=""):
@@ -77,6 +83,13 @@ class RestoreWorkflowTest(unittest.TestCase):
         self.assertFalse(any("GRANT CONNECT ON DATABASE arran_restore_fixture TO arran_runtime" in arg for call in calls for arg in call))
         self.assertIn("OWNER postgres", create)
         self.assertIn("migrator has unsafe privileges", guard)
+
+    def test_replay_failure_isolates_candidate_before_grants(self):
+        self.assertNotEqual(self.run_restore("replay").returncode, 0)
+        calls = self.calls()
+        self.assertTrue(any("SET arran.restore_token" in str(c) for c in calls))
+        self.assertTrue(any("ALLOW_CONNECTIONS false" in str(c) for c in calls[-2:]))
+        self.assertFalse(any(c[0] == "psql" and "-c" not in c for c in calls))
 
     def test_manifest_must_cover_the_actual_dump(self):
         (self.backup / "other").write_bytes(b"other")

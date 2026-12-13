@@ -86,6 +86,13 @@ func TestWithdrawalIntakeDisabledInAppComposition(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("enabled flag bypassed safety gate: %d", rec.Code)
 	}
+	req = httptest.NewRequest(http.MethodPut, "/account-deletion-request", nil)
+	req.Header.Set("Authorization", "Bearer "+login.AccessToken)
+	rec = httptest.NewRecorder()
+	application.Server.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("deletion gate bypassed: %d", rec.Code)
+	}
 	var count int
 	if err := scoped.QueryRowContext(ctx, `SELECT count(*) FROM withdrawal_requests`).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("disabled intake recorded %d requests: %v", count, err)
@@ -95,10 +102,12 @@ func TestWithdrawalIntakeDisabledInAppComposition(t *testing.T) {
 	rec = httptest.NewRecorder()
 	application.Server.Handler.ServeHTTP(rec, req)
 	var status struct {
-		Requested bool `json:"requested"`
-		Accepting bool `json:"accepting"`
+		Requested bool  `json:"requested"`
+		Accepting bool  `json:"accepting"`
+		Supported *bool `json:"deletion_supported"`
+		Deletion  *bool `json:"deletion_requested"`
 	}
-	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &status) != nil || status.Requested || status.Accepting {
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &status) != nil || status.Requested || status.Accepting || status.Supported == nil || *status.Supported || status.Deletion == nil || *status.Deletion {
 		t.Fatalf("incorrect status response: %d %s", rec.Code, rec.Body.String())
 	}
 	// With the identical healthy DB and owner, bypassing only the app-level

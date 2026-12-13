@@ -10,14 +10,33 @@ import (
 )
 
 func (r *Repository) WithdrawalRequested(ctx context.Context, userID int64) (bool, error) {
-	if userID <= 0 || identity.UserID(ctx) != userID {
-		return false, errors.New("authenticated user required")
-	}
-	var requested bool
-	err := r.db.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM withdrawal_requests WHERE user_id=$1)", userID).Scan(&requested)
+	requested, _, err := r.WithdrawalStatus(ctx, userID)
 	return requested, err
 }
+
+func (r *Repository) WithdrawalStatus(ctx context.Context, userID int64) (bool, bool, error) {
+	if userID <= 0 || identity.UserID(ctx) != userID {
+		return false, false, errors.New("authenticated user required")
+	}
+	var deletion bool
+	err := r.db.DB.QueryRowContext(ctx, "SELECT deletion_requested FROM withdrawal_requests WHERE user_id=$1", userID).Scan(&deletion)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return true, deletion, nil
+}
 func (r *Repository) RequestWithdrawal(ctx context.Context, userID int64) error {
+	return r.requestWithdrawal(ctx, userID, false)
+}
+
+func (r *Repository) RequestAccountDeletion(ctx context.Context, userID int64) error {
+	return r.requestWithdrawal(ctx, userID, true)
+}
+
+func (r *Repository) requestWithdrawal(ctx context.Context, userID int64, deletion bool) error {
 	if userID <= 0 || identity.UserID(ctx) != userID {
 		return errors.New("authenticated user required")
 	}
@@ -43,9 +62,10 @@ func (r *Repository) RequestWithdrawal(ctx context.Context, userID int64) error 
 		return errors.New("inactive user")
 	}
 	var completed sql.NullTime
-	err = tx.QueryRowContext(ctx, `SELECT completed_at FROM withdrawal_requests WHERE user_id=$1`, userID).Scan(&completed)
+	var recordedDeletion bool
+	err = tx.QueryRowContext(ctx, `SELECT completed_at,deletion_requested FROM withdrawal_requests WHERE user_id=$1`, userID).Scan(&completed, &recordedDeletion)
 	if err == nil {
-		if completed.Valid {
+		if completed.Valid || recordedDeletion != deletion {
 			return identity.ErrWithdrawalBlocked
 		}
 		return tx.Commit()
@@ -70,8 +90,16 @@ func (r *Repository) RequestWithdrawal(ctx context.Context, userID int64) error 
 	if busy {
 		return identity.ErrWithdrawalBlocked
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO withdrawal_requests(user_id) VALUES($1)`, userID); err != nil {
+	query := `INSERT INTO withdrawal_requests(user_id) VALUES($1)`
+	if deletion {
+		query = `INSERT INTO withdrawal_requests(user_id,deletion_requested) VALUES($1,TRUE)`
+	}
+	var recordedOwner int64
+	if err := tx.QueryRowContext(ctx, query+" RETURNING user_id, deletion_requested", userID).Scan(&recordedOwner, &recordedDeletion); err != nil {
 		return err
+	}
+	if recordedOwner != userID || recordedDeletion != deletion {
+		return identity.ErrWithdrawalBlocked
 	}
 	return tx.Commit()
 }

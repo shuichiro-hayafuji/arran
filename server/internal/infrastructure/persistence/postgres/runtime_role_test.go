@@ -130,6 +130,7 @@ func TestRuntimeRoleChecksMigrationsWithoutDDL(t *testing.T) {
 	exec("DROP TABLE " + schema + ".ai_usage_operations")
 	exec("ALTER TABLE " + schema + ".llm_usage DROP CONSTRAINT llm_usage_owner_id_unique")
 	exec("DROP TABLE " + schema + ".sync_consultation_reservations")
+	exec("DROP TABLE " + schema + ".account_deletion_binding")
 	exec("DROP TABLE " + schema + ".withdrawal_requests")
 	exec("DROP TABLE " + schema + ".withdrawal_batch_health")
 	exec("ALTER TABLE " + schema + ".admin_notifications DROP COLUMN withdrawal_uncertain")

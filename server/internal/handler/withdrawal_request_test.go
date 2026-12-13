@@ -19,13 +19,14 @@ type withdrawalFake struct {
 
 func (s *withdrawalFake) WithdrawalAcceptanceEnabled() bool { return false }
 
-func (s *withdrawalFake) WithdrawalRequested(ctx context.Context) (bool, error) {
+func (s *withdrawalFake) WithdrawalStatus(ctx context.Context) (bool, bool, error) {
 	if s.fail {
-		return false, errors.New("db")
+		return false, false, errors.New("db")
 	}
-	return s.records[identity.UserID(ctx)], nil
+	v := s.records[identity.UserID(ctx)]
+	return v, v, nil
 }
-func (s *withdrawalFake) RequestWithdrawal(ctx context.Context) error {
+func (s *withdrawalFake) RequestAccountDeletion(ctx context.Context) error {
 	if s.requestErr != nil {
 		return s.requestErr
 	}
@@ -39,7 +40,11 @@ func TestWithdrawalRequestOwnerRetryAndFailure(t *testing.T) {
 	store := &withdrawalFake{records: map[int64]bool{}}
 	h := NewWithServices(nil, nil, store)
 	call := func(method string, user int64) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(method, "/withdrawal-request", nil)
+		path := "/withdrawal-request"
+		if method == http.MethodPut {
+			path = "/account-deletion-request"
+		}
+		r := httptest.NewRequest(method, path, nil)
 		if user > 0 {
 			r = r.WithContext(identity.WithUser(r.Context(), user))
 		}
@@ -48,7 +53,7 @@ func TestWithdrawalRequestOwnerRetryAndFailure(t *testing.T) {
 		return w
 	}
 	for i := 0; i < 2; i++ {
-		if w := call(http.MethodPut, 1); w.Code != 200 || !strings.Contains(w.Body.String(), `"requested":true`) {
+		if w := call(http.MethodPut, 1); w.Code != 200 || !strings.Contains(w.Body.String(), `"deletion_requested":true`) || !strings.Contains(w.Body.String(), `"requested":true`) {
 			t.Fatalf("retry %d %s", w.Code, w.Body)
 		}
 	}

@@ -36,6 +36,14 @@ dc exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d "$2" -c 'ALTER SCHEMA pu
 # dump ACLs, including any grants that would expose this candidate to runtime.
 dc exec -T db pg_restore -U arran_migrator -d "$2" --no-owner --no-acl --exit-on-error --single-transaction < "$dir/database.dump"
 dc exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c "DO \$guard\$ BEGIN IF has_database_privilege('arran_runtime', '$2', 'CONNECT') THEN RAISE EXCEPTION 'runtime gained database CONNECT'; END IF; END \$guard\$"
+# Bind the maintenance connection to this fresh, isolated database. Never
+# grant runtime table privileges before deletion replay has committed.
+export ARRAN_DELETION_RESTORE_TOKEN
+ARRAN_DELETION_RESTORE_TOKEN=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+[[ "$ARRAN_DELETION_RESTORE_TOKEN" =~ ^[0-9a-f]{32}$ ]] || exit 1
+dc exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c "ALTER DATABASE $2 SET arran.restore_token = '$ARRAN_DELETION_RESTORE_TOKEN'"
+./account-deletion replay "$2"
+dc exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c "ALTER DATABASE $2 RESET arran.restore_token"
 dc exec -T db psql -X -v ON_ERROR_STOP=1 -U arran_migrator -d "$2" < grant-runtime.sql
 dc exec -T db psql -X -v ON_ERROR_STOP=1 -U arran_migrator -d "$2" -c 'SELECT version, applied_at FROM schema_migrations ORDER BY version'
 dc exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c "DO \$guard\$ BEGIN IF has_database_privilege('arran_runtime', '$2', 'CONNECT') THEN RAISE EXCEPTION 'runtime gained database CONNECT'; END IF; END \$guard\$"

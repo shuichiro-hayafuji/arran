@@ -2,10 +2,12 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"github.com/shuichirohayafuji/spendable-today/server/internal/identity"
 	"os"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestWithdrawalRequestDurabilityAndOwnerIsolation(t *testing.T) {
@@ -68,4 +70,39 @@ func verifyWithdrawalRequestDurabilityAndOwnerIsolation(t *testing.T) {
 	if err := r.db.DB.QueryRowContext(ctx, `SELECT reviewed_at IS NOT NULL FROM withdrawal_requests WHERE user_id=702`).Scan(&otherReviewed); err != nil || otherReviewed {
 		t.Fatalf("other owner marked reviewed: %v %v", otherReviewed, err)
 	}
+
+	t.Run("combined deletion is explicit and distinct from legacy withdrawal", func(t *testing.T) {
+		legacy := identity.WithUser(ctx, 701)
+		if err := r.RequestAccountDeletion(legacy, 701); !errors.Is(err, identity.ErrWithdrawalBlocked) {
+			t.Fatalf("legacy upgraded: %v", err)
+		}
+		if requested, deletion, err := r.WithdrawalStatus(legacy, 701); err != nil || !requested || deletion {
+			t.Fatalf("legacy status %v %v %v", requested, deletion, err)
+		}
+		if err := r.RequestAccountDeletion(legacy, 711); err == nil {
+			t.Fatal("wrong owner accepted")
+		}
+		if _, _, err := r.WithdrawalStatus(legacy, 711); err == nil {
+			t.Fatal("read other owner")
+		}
+		owner := identity.WithUser(ctx, 711)
+		for attempt := 0; attempt < 2; attempt++ {
+			if err := r.RequestAccountDeletion(owner, 711); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := r.RequestWithdrawal(owner, 711); !errors.Is(err, identity.ErrWithdrawalBlocked) {
+			t.Fatalf("legacy retry accepted %v", err)
+		}
+		if requested, deletion, err := r.WithdrawalStatus(owner, 711); err != nil || !requested || !deletion {
+			t.Fatalf("deletion status %v %v %v", requested, deletion, err)
+		}
+		if err := r.completeWithdrawal(ctx, 711, time.Now().Add(24*time.Hour)); err == nil {
+			t.Fatal("legacy completion bypassed deletion")
+		}
+		var untouched bool
+		if err := r.db.DB.QueryRowContext(ctx, `SELECT u.is_active AND w.completed_at IS NULL AND w.deletion_requested FROM users u JOIN withdrawal_requests w ON w.user_id=u.id WHERE u.id=711`).Scan(&untouched); err != nil || !untouched {
+			t.Fatalf("legacy batch did not roll back: %v %v", untouched, err)
+		}
+	})
 }
