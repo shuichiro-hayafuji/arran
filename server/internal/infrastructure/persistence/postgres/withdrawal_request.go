@@ -28,6 +28,20 @@ func (r *Repository) WithdrawalStatus(ctx context.Context, userID int64) (bool, 
 	}
 	return true, deletion, nil
 }
+
+// AccountDeletionReceipt re-reads the committed request under the authenticated
+// owner. The host independently obtains the same fields from its production DB.
+func (r *Repository) AccountDeletionReceipt(ctx context.Context, id int64) (string, string, error) {
+	if id <= 0 || identity.UserID(ctx) != id {
+		return "", "", errors.New("authenticated user required")
+	}
+	var owner, at string
+	err := r.db.DB.QueryRowContext(ctx, `SELECT u.evidence_owner_id,
+ to_char(w.requested_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+ FROM withdrawal_requests w JOIN users u ON u.id=w.user_id
+ WHERE w.user_id=$1 AND w.deletion_requested AND w.completed_at IS NULL AND u.is_active`, id).Scan(&owner, &at)
+	return owner, at, err
+}
 func (r *Repository) RequestWithdrawal(ctx context.Context, userID int64) error {
 	return r.requestWithdrawal(ctx, userID, false)
 }

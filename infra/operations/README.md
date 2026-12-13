@@ -142,4 +142,4 @@ FROM ai_user_consents WHERE withdrawal_pending = TRUE;
 
 [退会とデータ削除の方針](../../docs/product/account-deletion.md)に従い、新規の明示的な削除申込だけを扱います。旧会員無効化用の `arran-withdrawal`、`arran-withdrawal-health` の timer と service は停止し、`WITHDRAWAL_BATCH_ENABLED=false` を維持してください。旧申込は削除へ変更しません。
 
-[本番台帳の準備と日次処理](deletion-dynamo.md)に従い、`arran-deletion` と `arran-deletion-health` を導入します。初回検証は受付停止のまま行います。毎日日本時間0時の処理中はAPIが一時停止します。DBの復元手順は[削除と復元](account-deletion.md)を参照してください。処理前の申込の独立保全、通知、保存期限、実機・復元確認など公開前の条件を満たすまで `ACCOUNT_DELETION_ENABLED=false` を維持してください。
+[本番台帳の準備と日次処理](deletion-dynamo.md)に従い、`arran-admission.socket`、`arran-admission@.service`、`arran-deletion` と `arran-deletion-health` を導入します。初回検証は受付停止のまま行います。毎日日本時間0時の処理中はAPIが一時停止します。DBの復元手順は[削除と復元](account-deletion.md)を参照してください。処理前の申込の独立保全、通知、保存期限、実機・復元確認など公開前の条件を満たすまで `ACCOUNT_DELETION_ENABLED=false` を維持してください。

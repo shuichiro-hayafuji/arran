@@ -71,16 +71,46 @@ type DeletionJournal interface {
 }
 
 func ApplyAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expectedHead, token string, replay bool, j DeletionJournal) error {
-	return applyAccountDeletions(ctx, targetURL, name, ledgerID, expectedHead, token, replay, false, j)
+	return applyAccountDeletions(ctx, targetURL, name, ledgerID, expectedHead, token, replay, false, "", j)
 }
 
-// RecoverAccountDeletions re-applies an independently authorized journal to
-// the original isolated DB. Never select or append another day's requests.
-func RecoverAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expectedHead string, j DeletionJournal) error {
-	return applyAccountDeletions(ctx, targetURL, name, ledgerID, expectedHead, "", false, true, j)
+// ApplyPreservedAccountDeletions binds the host's confirmed request set to
+// the locked DB. A changed/new request cannot slip past the receipt check.
+func ApplyPreservedAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expectedHead, sealed string, recoverOnly bool, j DeletionJournal) error {
+	if !regexp.MustCompile("^[0-9a-f]{64}$").MatchString(sealed) {
+		return errUnsafeErasure
+	}
+	return applyAccountDeletions(ctx, targetURL, name, ledgerID, expectedHead, "", false, recoverOnly, sealed, j)
 }
 
-func applyAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expectedHead, token string, replay, recoverOnly bool, j DeletionJournal) error {
+func verifySealedRequests(ctx context.Context, tx *sql.Tx, sealed string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT u.evidence_owner_id,
+ to_char(w.requested_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+ FROM withdrawal_requests w JOIN users u ON u.id=w.user_id
+ WHERE w.deletion_requested AND w.completed_at IS NULL
+ ORDER BY u.evidence_owner_id COLLATE "C"`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	h := sha256.New()
+	for rows.Next() {
+		var owner, at string
+		if err = rows.Scan(&owner, &at); err != nil {
+			return err
+		}
+		h.Write([]byte(owner + " " + at + "\n"))
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != sealed {
+		return errUnsafeErasure
+	}
+	return nil
+}
+
+func applyAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expectedHead, token string, replay, recoverOnly bool, sealed string, j DeletionJournal) error {
 	if !regexp.MustCompile("^[a-z][a-z0-9_]{0,62}$").MatchString(name) || strings.HasPrefix(name, "arran_restore_") != replay || !regexp.MustCompile("^[0-9a-f]{32}$").MatchString(ledgerID) {
 		return errUnsafeErasure
 	}
@@ -127,6 +157,14 @@ func applyAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expec
 	owners := j.Owners()
 	if prefix < 0 || prefix > len(owners) || deletionPrefix(owners[:prefix]) != digest {
 		return errUnsafeErasure
+	}
+	if sealed != "" {
+		if !recoverOnly && prefix != len(owners) {
+			return errUnsafeErasure
+		}
+		if err = verifySealedRequests(ctx, tx, sealed); err != nil {
+			return err
+		}
 	}
 	if err = checkErasureEffects(ctx, tx); err != nil {
 		return err

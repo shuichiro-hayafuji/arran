@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -115,7 +116,8 @@ func TestWithdrawalIntakeDisabledInAppComposition(t *testing.T) {
 	activeConfig := cfg
 	activeConfig.WithdrawalBatchEnabled = false
 	activeConfig.AccountDeletionEnabled = true
-	enabled, err := New(ctx, activeConfig)
+	var lost, deniedWrite atomic.Bool
+	enabled, err := newWithAdmission(ctx, activeConfig, fixtureAdmission(t, &lost, &deniedWrite))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,9 +151,34 @@ func TestWithdrawalIntakeDisabledInAppComposition(t *testing.T) {
 	if res := call(http.MethodPut, "/withdrawal-request"); res.Code != 503 {
 		t.Fatal("legacy path reopened")
 	}
-	if res := call(http.MethodPut, "/account-deletion-request"); res.Code != 200 {
-		t.Fatalf("new intake status %d", res.Code)
+	deniedWrite.Store(true)
+	if res := call(http.MethodPut, "/account-deletion-request"); res.Code != 503 {
+		t.Fatal("refused preservation write admitted")
 	}
+	if err := scoped.QueryRowContext(ctx, "SELECT count(*) FROM withdrawal_requests WHERE user_id=$1", userID).Scan(&count); err != nil || count != 0 {
+		t.Fatal("created a request without a verified write path")
+	}
+	deniedWrite.Store(false)
+	lost.Store(true)
+	if res := call(http.MethodPut, "/account-deletion-request"); res.Code != 503 {
+		t.Fatal("admission acknowledged before independent preservation")
+	}
+	if res := call(http.MethodGet, "/withdrawal-request"); res.Code != 503 {
+		t.Fatal("unconfirmed admission exposed as accepted")
+	}
+	if err := scoped.QueryRowContext(ctx, "SELECT count(*) FROM withdrawal_requests WHERE user_id=$1 AND deletion_requested", userID).Scan(&count); err != nil || count != 1 {
+		t.Fatal("pending request lost")
+	}
+	lost.Store(false)
+	assertStatus(true)
+	if !status.Requested || status.Deletion == nil || !*status.Deletion {
+		t.Fatal("status retry did not recover")
+	}
+	deniedWrite.Store(true)
+	if res := call(http.MethodPut, "/account-deletion-request"); res.Code != 200 {
+		t.Fatalf("repeated request required a new write probe: %d", res.Code)
+	}
+	deniedWrite.Store(false)
 	assertStatus(true)
 	if !status.Requested || status.Deletion == nil || !*status.Deletion {
 		t.Fatal("combined intent missing")

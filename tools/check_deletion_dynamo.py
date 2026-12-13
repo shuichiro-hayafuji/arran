@@ -1,6 +1,9 @@
 """Run real PostgreSQL and DynamoDB Local without using cloud credentials."""
 from contextlib import ExitStack
 import os
+import hashlib
+import sys
+from unittest.mock import patch
 import secrets
 import socket
 import subprocess
@@ -8,6 +11,9 @@ import tempfile
 import time
 from pathlib import Path
 from check_deletion_restore import ROOT, check, cluster, run, sql
+
+sys.path.insert(0, str(ROOT))
+from infra.operations import deletion_admission as admission
 
 IMAGE = "amazon/dynamodb-local@sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86"
 
@@ -70,7 +76,31 @@ def main():
             time.sleep(0.5)
         else:
             raise RuntimeError("DynamoDB Local did not start")
-        env = {**os.environ, "ARRAN_DELETION_TEST_ENDPOINT": "http://"+address,
+        ledger = sql(host, "arran_batch", "SELECT ledger_id FROM account_deletion_binding")
+        # Run the production host query only against the disposable cluster.
+        real_run = subprocess.run
+
+        def local_query(args, **kwargs):
+            check(args[:4] == ["docker", "exec", "-i", "arran-production-db-1"], "unexpected command")
+            return real_run([*args[:3], host, *args[4:-3], "postgres", "-d", "arran_batch"], **kwargs)
+
+        with patch.object(admission.subprocess, "run", side_effect=local_query):
+            rows = admission.pending(ledger)
+            check(len(rows) == 1 and rows == admission.pending(ledger, "1") and
+                  not admission.pending(ledger, "2"), "admission owner mismatch")
+            request = " ".join(rows[0][1:])
+        sql(host, "arran_batch", "UPDATE users SET is_active=false WHERE id=1")
+        with patch.object(admission.subprocess, "run", side_effect=local_query):
+            for user in (None, "1"):
+                try:
+                    admission.pending(ledger, user)
+                except ValueError:
+                    pass
+                else:
+                    raise RuntimeError("inactive owner skipped in preflight")
+        sql(host, "arran_batch", "UPDATE users SET is_active=true WHERE id=1")
+        env = {**os.environ, "ARRAN_DELETION_TEST_SEALED": hashlib.sha256((request+"\n").encode()).hexdigest(),
+               "ARRAN_DELETION_TEST_ENDPOINT": "http://"+address,
                "ARRAN_DELETION_TEST_PG": url, "ARRAN_DELETION_TEST_TOKEN": token,
                "ARRAN_DELETION_TEST_ID": sql(host, "arran_batch", "SELECT ledger_id FROM account_deletion_binding"),
                "ARRAN_DELETION_TEST_OWNER": sql(host, "arran_batch", "SELECT evidence_owner_id FROM users WHERE id=1")}
