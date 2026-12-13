@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../app/constants/space_theme.dart';
+import '../../../../shared/widgets/app_information.dart';
 import '../../../session/provider/session_provider.dart';
 import 'login_intent.dart';
 import 'login_view_model.dart';
@@ -51,7 +52,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Text('管理者が登録したアカウントでログインしてください。'),
+                      const Text('ログインには、管理者が発行したユーザー名とパスワードが必要です。'),
                       AppSpace.syXxl,
                       TextField(
                         controller: _username,
@@ -86,6 +87,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                         onPressed: state.busy ? null : _login,
                         child: Text(state.busy ? 'ログイン中…' : 'ログイン'),
                       ),
+                      AppSpace.syXl,
+                      const AppInformationLinks(),
                     ],
                   ),
                 ),

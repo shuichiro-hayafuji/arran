@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../../../shared/widgets/app_information.dart';
 import '../../../session/provider/session_provider.dart';
 import 'ai_consent_card.dart';
 import 'withdrawal_request_card.dart';
@@ -52,6 +53,7 @@ class SettingsScreen extends ConsumerWidget {
         const AiConsentCard(),
         const SizedBox(height: 20),
         const WithdrawalRequestCard(),
+        const AppInformationLinks(),
         const SizedBox(height: 20),
         Text(
           '接続先',
