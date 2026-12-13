@@ -128,6 +128,26 @@ else: raise AssertionError(name)
 '''
 
 
+class PublicInformationTest(unittest.TestCase):
+    def test_public_directory_contains_only_reviewed_documents_and_styles(self):
+        public = OPERATIONS / 'public'
+        self.assertFalse(public.is_symlink())
+        entries = list(public.rglob('*'))
+        self.assertFalse(any(path.is_symlink() for path in entries))
+        self.assertEqual({path.relative_to(public).as_posix() for path in entries},
+                         {'privacy', 'privacy/index.html', 'support', 'support/index.html', 'app-info.css'})
+        self.assertTrue((public / 'app-info.css').read_text().strip())
+        for name, other in (('privacy', 'support'), ('support', 'privacy')):
+            html = (public / name / 'index.html').read_text()
+            for term in ('href="/app-info.css"', f'href="/{other}/"', 'mailto:spendablepartner@gmail.com',
+                         'ご本人が同意した場合に限り', 'OpenAI', '毎日午前0時（日本時間）', '受付を停止している間'):
+                self.assertIn(term, html)
+            for term in ('公開前', 'class="draft"', '<script', '<form'):
+                self.assertNotIn(term, html)
+        self.assertIn('ランダムな識別子、申込時刻', (public / 'privacy/index.html').read_text())
+        self.assertIn('管理者が発行したユーザー名', (public / 'support/index.html').read_text())
+
+
 class ReleaseWorkflowTest(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

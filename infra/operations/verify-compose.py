@@ -27,6 +27,13 @@ assert services['db']['healthcheck']['test'][1].endswith(' -d postgres')
 assert set(services['db']['networks']) == {'backend'}
 assert services['api']['read_only'] is True
 for name, service in services.items():
+    public = [v for v in service.get('volumes', []) if v.get('source') == str(root / 'public') or
+              v['target'] == '/srv/app-info']
+    if name == 'caddy':
+        assert len(public) == 1 and public[0]['type'] == 'bind' and public[0]['read_only']
+        assert public[0]['source'] == str(root / 'public') and public[0]['target'] == '/srv/app-info'
+    else:
+        assert not public
     mounts = [v for v in service.get('volumes', []) if v['target'] == '/run/arran-admission']
     if name == 'api':
         assert len(mounts) == 1 and mounts[0]['read_only'] and mounts[0]['source'] == str(root/'run/deletion')

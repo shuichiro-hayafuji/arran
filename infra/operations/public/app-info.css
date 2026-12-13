@@ -1,0 +1,20 @@
+:root {
+  color-scheme: light;
+  font-family: system-ui, -apple-system, sans-serif;
+  color: #1c2633;
+  background: #fff;
+}
+body { margin: 0; overflow-wrap: anywhere; line-height: 1.75; }
+.wrap { box-sizing: border-box; width: min(100%, 48rem); margin-inline: auto; padding-inline: 1.25rem; }
+.site-header { background: #112638; color: #fff; }
+.brand { padding-block: 1rem; font-size: 1.125rem; font-weight: 700; }
+main { padding-block: clamp(1.5rem, 5vw, 3rem); }
+h1 { font-size: clamp(1.75rem, 6vw, 2.6rem); line-height: 1.25; margin-block: 1.5rem .75rem; }
+h2 { font-size: 1.25rem; margin-block: 0 .5rem; }
+section { margin-block: 1.75rem; }
+p { margin-block: .5rem 1rem; }
+dt { font-weight: 700; }
+dd { margin: .15rem 0 1rem; }
+a { color: #164e78; text-underline-offset: .16em; }
+a:focus-visible { outline: 2px solid #164e78; outline-offset: 3px; }
+footer { border-top: 1px solid #d2dce5; margin-top: 2rem; padding-top: 1rem; }
