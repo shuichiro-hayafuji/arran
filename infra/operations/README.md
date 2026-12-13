@@ -23,6 +23,14 @@ CloudFormationはホスト・static IP・backup bucket・書込み専用IAMユ�
 6. rootで `./init-secrets.py` を一度だけ実行します。既存秘密の上書きを拒否します。`secrets/` は0700、API用URLとOpenAIキーはuid10001・0400。PostgreSQL用パスワードはイメージのUID差を許容するためroot所有0444ですが、rootのみ入れる親ディレクトリで保護し、必要なファイルだけをDBへマウントします。Composeのfile secretは暗号化保管ではなくbind mountです。
 7. OpenAIを利用する場合は安全なホスト側入力で `secrets/openai_key` を埋めます。ファイルのuid10001/0400を維持し、キーをshell履歴や引数へ含めません。`init-secrets.py` はDB初期化後に再実行しません。パスワード変更はDBのALTER ROLEと対応URLファイルを保守時間に同期変更します。APIへ移行者/管理者のパスワードを渡しません。
 
+### プライバシーポリシーとサポートの公開
+
+`public/` はCaddyだけに `/srv/app-info` として読み取り専用でマウントします。配備対象は `privacy/index.html`、`support/index.html`、`app-info.css` の3ファイルだけです。ディレクトリはroot所有とし、原稿、バックアップ、シンボリックリンク、設定ファイルを置かないでください。初回導入時は `compose.yaml`、`Caddyfile`、`public/` を一緒に更新し、通常の配備手順でマウントを反映します。
+
+- 公開URLは `https://<DOMAIN>/privacy/` と `https://<DOMAIN>/support/` です。末尾のスラッシュを含めて登録してください。この2パスと `/app-info.css` のGET、HEADだけをCaddyが配信します。ほかのパスやメソッドは従来どおりAPIへ渡します。
+- 配備前にローカルで `python3 infra/operations/verify-compose.py` を実行します。検証対象のCaddyイメージをローカルに用意し、リポジトリルートで `CADDY_IMAGE='caddy@sha256:検証済みの値' sh infra/test/public_pages.sh` を実行します。ネットワークを隔離した使い捨てコンテナで、実際のCaddy設定と認証を要求する模擬APIを使い分けます。外部接続や本番の認証情報は不要です。
+- 配備後は両ページとCSSのGET、HEADが200を返し、リンク先と窓口、アプリ内の説明が一致することを確認します。認証なしの業務APIは引き続き拒否されることを確認します。Caddyを停止する保守中はこの2ページも一時的に閲覧できません。アプリ内の説明はオフラインでも読めます。
+
 ## 3. 外部バックアップの資格情報
 
 LightsailにEC2 instance profileは付けられません。この構成はCDKが作成した `arran-production-backup-writer` だけにアクセスキーを発行し、ホストrootの `~/.aws/credentials`（0600、親0700）へ `aws configure --profile arran-backup` の対話入力で保存します。IAMコンソールログイン権限は付けません。個人の管理者/rootキーを置きません。

@@ -83,6 +83,7 @@ services:
       DOMAIN: ${DOMAIN:?Set the owned public DNS name}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./public:/srv/app-info:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:

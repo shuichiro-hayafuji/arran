@@ -3,5 +3,20 @@
     request_body {
         max_size 10MB
     }
-    reverse_proxy api:8080
+    @appInfo {
+        method GET HEAD
+        expression `{http.request.orig_uri}.matches('^/(privacy/|support/|app-info[.]css)([?].*)?$')`
+    }
+    handle @appInfo {
+        root * /srv/app-info
+        header {
+            Content-Security-Policy "default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+            X-Content-Type-Options nosniff
+            Referrer-Policy no-referrer
+        }
+        file_server
+    }
+    handle {
+        reverse_proxy api:8080
+    }
 }
