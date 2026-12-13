@@ -130,6 +130,7 @@ func TestRuntimeRoleChecksMigrationsWithoutDDL(t *testing.T) {
 	exec("DROP TABLE " + schema + ".ai_usage_operations")
 	exec("ALTER TABLE " + schema + ".llm_usage DROP CONSTRAINT llm_usage_owner_id_unique")
 	exec("DROP TABLE " + schema + ".sync_consultation_reservations")
+	exec("DROP TABLE " + schema + ".account_deletion_receipts")
 	exec("DROP TABLE " + schema + ".account_deletion_binding")
 	exec("DROP TABLE " + schema + ".withdrawal_requests")
 	exec("DROP TABLE " + schema + ".withdrawal_batch_health")
@@ -312,6 +313,14 @@ func TestRuntimeRoleChecksMigrationsWithoutDDL(t *testing.T) {
 	}
 	if _, err := r.db.DB.ExecContext(ctx, "UPDATE withdrawal_requests SET requested_at=now()"); err == nil {
 		t.Fatal("runtime may update withdrawal requests")
+	}
+	if done, err := r.DeletionCompleted(ctx, strings.Repeat("a", 64)); err != nil || done {
+		t.Fatal("lookup should be read-only and unknown")
+	}
+	for _, q := range []string{"INSERT INTO account_deletion_receipts VALUES (repeat('a',64))", "UPDATE account_deletion_receipts SET lookup_hash=repeat('b',64)", "DELETE FROM account_deletion_receipts"} {
+		if _, err := r.db.DB.ExecContext(ctx, q); err == nil {
+			t.Fatal("runtime can forge or delete completion")
+		}
 	}
 	if _, err := r.db.DB.ExecContext(ctx, "DELETE FROM schema_migrations WHERE version=3"); err == nil {
 		t.Fatal("runtime role can modify migration history")

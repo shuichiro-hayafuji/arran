@@ -15,7 +15,8 @@ DBに管理者がユーザーを登録し、Flutterのネイティブアプリ�
 
 ## APIとセッション
 
-- 公開: `GET /health`、`GET /healthz`、`POST /auth/login`、CORS preflight。
+- 公開: `GET /health`、`GET /healthz`、`POST /auth/login`、`POST /account-deletion-status`、CORS preflight。
+- 退会後の完了照会は受付番号を知る人が利用できる。照会先には番号をJSON本文でのみ送り、URL、アクセスログ、応答、キャッシュには残さない。誤入力を含めてAPIプロセスごとに毎分30回まで。番号を知っていても会員情報や申込の有無を照会することはできない。
 - `POST /auth/login`: `{"username":"alice","password":"..."}`。成功時は`access_token`、`token_type: Bearer`、`expires_at`、`user: {id, username}`。
 - 保護API: `Authorization: Bearer <access_token>`が必要。将来追加したパスもデフォルトで保護されます。
 - `GET /auth/me`: 現在のユーザーを確認。

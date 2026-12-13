@@ -18,17 +18,32 @@ class WithdrawalStatus {
     required this.accepting,
     required this.deletionSupported,
     required this.deletionRequested,
+    this.receipt,
   });
   final bool requested;
   final bool accepting;
   final bool deletionSupported;
   final bool deletionRequested;
+  final String? receipt;
   bool get canSubmit => accepting && deletionSupported && !requested;
 }
 
 class WithdrawalRequestRepository {
   const WithdrawalRequestRepository(this._client);
   final ApiClient _client;
+  // An older server may not yet issue a receipt. Never attach a code
+  // to a legacy withdrawal or silently accept malformed credentials.
+  String? _receipt(Map<String, dynamic> data) {
+    if (!data.containsKey('receipt')) return null;
+    final code = data['receipt'];
+    if (data['deletion_requested'] != true ||
+        code is! String ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(code)) {
+      throw const FormatException();
+    }
+    return code;
+  }
+
   Future<WithdrawalStatus> get() async {
     final response = await _client.get('/withdrawal-request');
     final data = parseMap(response.data);
@@ -49,10 +64,11 @@ class WithdrawalRequestRepository {
       accepting: accepting,
       deletionSupported: supported == true,
       deletionRequested: deletion == true,
+      receipt: _receipt(data),
     );
   }
 
-  Future<void> submit(int generation) async {
+  Future<String?> submit(int generation) async {
     final response = await _client.put(
       '/account-deletion-request',
       options: Options(extra: {expectedSessionGenerationKey: generation}),
@@ -63,5 +79,6 @@ class WithdrawalRequestRepository {
         data['deletion_requested'] != true) {
       throw const FormatException();
     }
+    return _receipt(data);
   }
 }

@@ -103,10 +103,11 @@ func TestWithdrawalIntakeDisabledInAppComposition(t *testing.T) {
 	rec = httptest.NewRecorder()
 	application.Server.Handler.ServeHTTP(rec, req)
 	var status struct {
-		Requested bool  `json:"requested"`
-		Accepting bool  `json:"accepting"`
-		Supported *bool `json:"deletion_supported"`
-		Deletion  *bool `json:"deletion_requested"`
+		Requested bool   `json:"requested"`
+		Receipt   string `json:"receipt"`
+		Accepting bool   `json:"accepting"`
+		Supported *bool  `json:"deletion_supported"`
+		Deletion  *bool  `json:"deletion_requested"`
 	}
 	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &status) != nil || status.Requested || status.Accepting || status.Supported == nil || *status.Supported || status.Deletion == nil || *status.Deletion {
 		t.Fatalf("incorrect status response: %d %s", rec.Code, rec.Body.String())
@@ -174,8 +175,26 @@ func TestWithdrawalIntakeDisabledInAppComposition(t *testing.T) {
 	if !status.Requested || status.Deletion == nil || !*status.Deletion {
 		t.Fatal("status retry did not recover")
 	}
+	var owner string
+	if err := scoped.QueryRowContext(ctx, "SELECT evidence_owner_id FROM users WHERE id=$1", userID).Scan(&owner); err != nil || status.Receipt != identity.DeletionReceipt(owner) || len(status.Receipt) != 64 {
+		t.Fatal("receipt unavailable on authenticated retry")
+	}
+	lookup := func(code string, want bool) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/account-deletion-status", bytes.NewBufferString(`{"receipt":"`+code+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		enabled.Server.Handler.ServeHTTP(w, req)
+		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || w.Body.String() != fmt.Sprintf("{\"completed\":%t}\n", want) {
+			t.Fatal("unsafe public status", w.Code)
+		}
+	}
+	lookup(status.Receipt, false)
 	deniedWrite.Store(true)
-	if res := call(http.MethodPut, "/account-deletion-request"); res.Code != 200 {
+	var repeated struct {
+		Receipt string `json:"receipt"`
+	}
+	if res := call(http.MethodPut, "/account-deletion-request"); res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &repeated) != nil || repeated.Receipt != status.Receipt {
 		t.Fatalf("repeated request required a new write probe: %d", res.Code)
 	}
 	deniedWrite.Store(false)
@@ -187,6 +206,7 @@ func TestWithdrawalIntakeDisabledInAppComposition(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	lookup(status.Receipt, false)
 	// With the identical healthy DB and owner, bypassing only the app-level
 	// switch must be able to record the request. This proves the earlier 503 is
 	// not an accidental consequence of missing heartbeat or other preconditions.
@@ -209,4 +229,14 @@ func TestWithdrawalIntakeDisabledInAppComposition(t *testing.T) {
 	if err := RefreshWithdrawalBatchHealth(ctx, cfg); err == nil {
 		t.Fatal("disabled batch refreshed scheduler health")
 	}
+	if _, err := scoped.ExecContext(ctx, "UPDATE users SET is_active=false WHERE id=$1", userID); err != nil {
+		t.Fatal(err)
+	}
+	lookup(status.Receipt, false)
+	if _, err := scoped.ExecContext(ctx, "INSERT INTO account_deletion_receipts VALUES ($1)", identity.DeletionLookup(status.Receipt)); err != nil {
+		t.Fatal(err)
+	}
+	lookup(status.Receipt, true)
+	lookup(identity.DeletionReceipt("another"), false)
+
 }

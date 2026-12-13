@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"regexp"
 	"strings"
+
+	"github.com/shuichirohayafuji/spendable-today/server/internal/identity"
 )
 
 // Explicit allowlist: an unreviewed migration must not silently leave a copy.
-const deletionTables = "account_deletion_binding,admin_notifications,ai_consent_inflight," +
+const deletionTables = "account_deletion_binding,account_deletion_receipts,admin_notifications,ai_consent_inflight," +
 	"ai_consent_policy,ai_consent_policy_lock,ai_consent_policy_versions," +
 	"ai_usage_operations,ai_user_consents,auth_attempts," +
 	"auth_sessions,chat_purchase_schedule,chat_requests," +
@@ -139,6 +141,39 @@ func applyAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expec
 			return errUnsafeErasure
 		}
 	}
+	// A pre-receipt backup is upgraded only in its isolated replay transaction.
+	// Never migrate an arbitrary database or the live production DB here.
+	if replay {
+		var installed bool
+		if err = tx.QueryRowContext(ctx, "SELECT to_regclass('public.account_deletion_receipts') IS NOT NULL").Scan(&installed); err != nil {
+			return err
+		}
+		if !installed {
+			old := strings.Replace(deletionTables, "account_deletion_receipts,", "", 1)
+			if checkDeletionTables(ctx, tx, name, old) != nil {
+				return errUnsafeErasure
+			}
+			if _, e := tx.ExecContext(ctx, "LOCK TABLE "+old+" IN ACCESS EXCLUSIVE MODE NOWAIT"); e != nil {
+				return e
+			}
+			if checkErasureEffects(ctx, tx) != nil {
+				return errUnsafeErasure
+			}
+			n, e := appliedPrefix(ctx, tx)
+			if e != nil || (n != 39 && n != 40) {
+				return errUnsafeErasure
+			}
+			for _, migration := range migrations[n:41] {
+				contents, e := migrationFiles.ReadFile(migration.file)
+				if e != nil {
+					return e
+				}
+				if _, e = tx.ExecContext(ctx, string(contents)); e != nil {
+					return e
+				}
+			}
+		}
+	}
 	if err = checkDeletionIsolation(ctx, tx, name); err != nil {
 		return err
 	}
@@ -146,7 +181,7 @@ func applyAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expec
 		return err
 	}
 	n, err := appliedPrefix(ctx, tx)
-	if err != nil || (n != 39 && n != 40) {
+	if err != nil || n != 41 {
 		return errUnsafeErasure
 	}
 	var prefix int
@@ -211,6 +246,22 @@ func applyAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expec
 		}
 	}
 	owners = j.Owners()
+	// Reconstruct from the verified journal, even if the dump predates the
+	// request. An absent or inactive account alone is never completion.
+	for _, owner := range owners {
+		lookup := identity.DeletionLookup(identity.DeletionReceipt(owner))
+		if _, err = tx.ExecContext(ctx, "INSERT INTO account_deletion_receipts(lookup_hash) VALUES ($1) ON CONFLICT DO NOTHING", lookup); err != nil {
+			return err
+		}
+		var present bool
+		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT FROM account_deletion_receipts WHERE lookup_hash=$1)", lookup).Scan(&present); err != nil || !present {
+			return errUnsafeErasure
+		}
+	}
+	var recorded int
+	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM account_deletion_receipts").Scan(&recorded); err != nil || recorded != len(owners) {
+		return errUnsafeErasure
+	}
 	result, err := tx.ExecContext(ctx, `UPDATE account_deletion_binding SET applied_count=$1,applied_digest=$2 WHERE singleton AND ledger_id=$3`, len(owners), deletionPrefix(owners), ledgerID)
 	if err != nil {
 		return err
@@ -228,6 +279,9 @@ func applyAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expec
 }
 
 func checkDeletionIsolation(ctx context.Context, tx *sql.Tx, name string) error {
+	return checkDeletionTables(ctx, tx, name, deletionTables)
+}
+func checkDeletionTables(ctx context.Context, tx *sql.Tx, name, tables string) error {
 	var ok bool
 	if _, err := tx.ExecContext(ctx, "SELECT pg_stat_clear_snapshot()"); err != nil {
 		return err
@@ -240,7 +294,7 @@ func checkDeletionIsolation(ctx context.Context, tx *sql.Tx, name string) error 
  WHERE n.nspname='public' AND c.relkind='r' AND c.relpersistence='p')=$2
  AND NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_'
- AND c.relkind IN ('r','p','f','m') AND (n.nspname<>'public' OR c.relkind<>'r' OR c.relpersistence<>'p'))`, name, deletionTables).Scan(&ok)
+ AND c.relkind IN ('r','p','f','m') AND (n.nspname<>'public' OR c.relkind<>'r' OR c.relpersistence<>'p'))`, name, tables).Scan(&ok)
 	if err != nil {
 		return err
 	}

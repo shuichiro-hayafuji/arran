@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from check_deletion_restore import ROOT, check, cluster, run, sql
+from check_deletion_restore import COMMIT_FAULT, ROOT, check, cluster, run, sql
 
 sys.path.insert(0, str(ROOT))
 from infra.operations import deletion_admission as admission
@@ -59,12 +59,7 @@ def main():
         sql(host, "arran_batch", """INSERT INTO withdrawal_requests(user_id,requested_at,deletion_requested)
              VALUES (1,now()-interval '2 days',true),(2,now()-interval '2 days',false)""")
         # The first commit fails only after the independent journal is durable.
-        sql(host, "arran_batch", """CREATE SEQUENCE fault_counter;
-             CREATE FUNCTION abort_once() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN IF nextval('fault_counter')=1 THEN RAISE EXCEPTION 'commit failure'; END IF;
-             RETURN NEW; END $$;
-             CREATE CONSTRAINT TRIGGER interrupt AFTER UPDATE ON account_deletion_binding
-             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION abort_once()""")
+        sql(host, "arran_batch", COMMIT_FAULT)
         for _ in range(60):
             try:
                 with socket.create_connection(("127.0.0.1", int(address.split(":")[1])), timeout=1) as sock:

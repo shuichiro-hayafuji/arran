@@ -65,10 +65,10 @@ func TestWithdrawalRequestServiceBindsAuthenticatedOwner(t *testing.T) {
 	store := &withdrawalStoreFake{}
 	var deny atomic.Bool
 	service := withdrawalRequestService{repository: store, enabled: true, preservation: fixtureAdmission(t, &deny, &deny)}
-	if err := (withdrawalRequestService{repository: store}).RequestAccountDeletion(identity.WithUser(context.Background(), 1)); err == nil {
+	if _, err := (withdrawalRequestService{repository: store}).RequestAccountDeletion(identity.WithUser(context.Background(), 1)); err == nil {
 		t.Fatal("request accepted when the batch is disabled")
 	}
-	if err := service.RequestAccountDeletion(context.Background()); err == nil {
+	if _, err := service.RequestAccountDeletion(context.Background()); err == nil {
 		t.Fatal("missing user accepted")
 	}
 	if _, _, err := service.WithdrawalStatus(context.Background()); err == nil {
@@ -77,7 +77,7 @@ func TestWithdrawalRequestServiceBindsAuthenticatedOwner(t *testing.T) {
 	if len(store.ids) != 0 {
 		t.Fatal("missing user reached store")
 	}
-	if err := service.RequestAccountDeletion(identity.WithUser(context.Background(), 3)); err != nil {
+	if _, err := service.RequestAccountDeletion(identity.WithUser(context.Background(), 3)); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := service.WithdrawalStatus(identity.WithUser(context.Background(), 8)); err != nil {
@@ -92,7 +92,11 @@ func TestStaleDeletionHealthSkipsWriteProbe(t *testing.T) {
 	store := &withdrawalStoreFake{unavailable: true}
 	socket := fixtureAdmission(t, &atomic.Bool{}, &atomic.Bool{})
 	service := withdrawalRequestService{repository: store, enabled: true, preservation: socket}
-	if err := service.RequestAccountDeletion(identity.WithUser(context.Background(), 3)); err == nil || len(store.ids) != 1 {
+	if _, err := service.RequestAccountDeletion(identity.WithUser(context.Background(), 3)); err == nil || len(store.ids) != 1 {
 		t.Fatal("unready database reached admission")
 	}
+}
+
+func (s *withdrawalStoreFake) DeletionCompleted(context.Context, string) (bool, error) {
+	return false, nil
 }

@@ -58,6 +58,7 @@ func newHandlerConfig(apiApplication *application.Application, gate ConsentServi
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "旧バージョンからは退会を申し込めません。")
 	})
 	mux.HandleFunc("PUT /account-deletion-request", handler.putAccountDeletionRequest)
+	mux.HandleFunc("POST /account-deletion-status", handler.checkAccountDeletion)
 	mux.HandleFunc("GET /ai-consent", handler.getAIConsent)
 	mux.HandleFunc("PUT /ai-consent", handler.grantAIConsent)
 	mux.HandleFunc("DELETE /ai-consent", handler.withdrawAIConsent)
@@ -534,10 +535,15 @@ func logMiddleware(next http.Handler) http.Handler {
 		start := time.Now()
 		writer := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(writer, r)
+		path := r.URL.Path
+		// A misdirected receipt in a path suffix must not reach access logs.
+		if strings.HasPrefix(path, "/account-deletion-status") {
+			path = "/account-deletion-status"
+		}
 		log.Printf(
 			"%s %s status=%d duration=%s",
 			r.Method,
-			r.URL.Path,
+			path,
 			writer.status,
 			time.Since(start).Round(time.Millisecond),
 		)

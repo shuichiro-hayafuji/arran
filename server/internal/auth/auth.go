@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shuichirohayafuji/spendable-today/server/internal/identity"
@@ -40,9 +41,12 @@ type Store interface {
 }
 
 type Service struct {
-	store     Store
-	dummyHash string
-	slots     chan struct{}
+	store       Store
+	dummyHash   string
+	slots       chan struct{}
+	statusMu    sync.Mutex
+	statusReset time.Time
+	statusCount int
 }
 
 func New(store Store) *Service {
@@ -58,6 +62,23 @@ func New(store Store) *Service {
 func digest(value string) string {
 	sum := sha256.Sum256([]byte(value))
 	return hex.EncodeToString(sum[:])
+}
+
+// Bound all public lookups (including malformed attempts) without logging
+// receipts, trusting forwarded IP headers or affecting the login limiter.
+func (s *Service) allowStatus() bool {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	now := time.Now()
+	if !now.Before(s.statusReset) {
+		s.statusReset = now.Add(time.Minute)
+		s.statusCount = 0
+	}
+	if s.statusCount >= 30 {
+		return false
+	}
+	s.statusCount++
+	return true
 }
 
 // Wrap は明示的に公開したログイン・ヘルスチェック等を除き、全ルートに認証を要求する。
@@ -78,6 +99,15 @@ func (s *Service) Wrap(next http.Handler) http.Handler {
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/auth/login" {
 			s.login(w, r)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.EscapedPath() == "/account-deletion-status" {
+			if !s.allowStatus() {
+				w.Header().Set("Retry-After", "60")
+				respond(w, 429, map[string]string{"error": "rate_limited"})
+				return
+			}
+			next.ServeHTTP(w, r)
 			return
 		}
 		fields := strings.Fields(r.Header.Get("Authorization"))
