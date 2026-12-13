@@ -25,7 +25,7 @@ class MyApp extends StatelessWidget {
         // ログインの切替・失効時に、前の利用者のデータを含む Provider を作り直す。
         key: ValueKey(authSession.generation),
         child: MaterialApp.router(
-          title: 'AI 家計アドバイザー',
+          title: '支出管理AI',
           routerConfig: appRouter,
           theme: AppTheme.standard,
         ),
