@@ -10,8 +10,13 @@ release_lock() {
     flock -n 8 || exit 1
   else
     exec 8>state/release.lock
-    flock -n 8 || { echo "Another release or backup is running" >&2; exit 1; }
+    local wait=(-n)
+    if [[ ${2:-} = --wait-for-probe ]]; then wait=(-w 120); fi
+    flock "${wait[@]}" 8 || { echo "Another release or backup is running" >&2; exit 1; }
   fi
+  [[ ! -e state/deletion-blocked && ! -L state/deletion-blocked ]] || {
+    echo "Deletion recovery required; release and backup blocked" >&2; exit 1;
+  }
 }
 atomic_copy() {
   local temporary

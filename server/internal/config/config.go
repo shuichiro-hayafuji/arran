@@ -23,6 +23,7 @@ type Config struct {
 	Environment            string
 	PagerDutyRoutingKey    string
 	WithdrawalBatchEnabled bool
+	AccountDeletionEnabled bool
 }
 
 // AutoMigrate keeps automatic migrations limited to local and development runs.
@@ -44,6 +45,10 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("WITHDRAWAL_BATCH_ENABLED must be true or false")
 	}
 
+	deletionEnabled := envOrDefault("ACCOUNT_DELETION_ENABLED", "false")
+	if deletionEnabled != "true" && deletionEnabled != "false" {
+		return Config{}, fmt.Errorf("ACCOUNT_DELETION_ENABLED must be true or false")
+	}
 	reasoningEffort := envOrDefault("OPENAI_REASONING_EFFORT", "medium")
 	switch reasoningEffort {
 	case "none", "low", "medium", "high", "xhigh", "max":
@@ -62,6 +67,7 @@ func Load() (Config, error) {
 		Environment:            envOrDefault("APP_ENVIRONMENT", "local"),
 		PagerDutyRoutingKey:    os.Getenv("PAGERDUTY_ROUTING_KEY"),
 		WithdrawalBatchEnabled: withdrawalEnabled,
+		AccountDeletionEnabled: deletionEnabled == "true" && !withdrawalEnabled,
 	}, nil
 }
 

@@ -10,20 +10,43 @@ import (
 )
 
 // RunAccountDeletion is composed exclusively for the offline maintenance command.
-func RunAccountDeletion(ctx context.Context, target, ledger, name, id, head, token string, replay bool) (result error) {
+func RunAccountDeletion(ctx context.Context, target, ledger, name, id, head, token, mode string, priorCount int, priorDigest string) (position int, digest string, result error) {
+	if mode != "batch" && mode != "replay" && mode != "recover" {
+		return 0, "", errors.New("unsupported operation")
+	}
+	replay := mode == "replay"
+	if mode == "recover" && (ledger != "dynamodb" || name != "arran") {
+		return 0, "", errors.New("unsupported recovery target")
+	}
 	if ledger == "dynamodb" {
 		j, err := deletionledger.OpenProduction(ctx, id)
 		if err != nil {
-			return err
+			return 0, "", err
 		}
 		defer func() { result = errors.Join(result, j.Close()) }()
-		return postgres.ApplyAccountDeletions(ctx, target, name, id, head, token, replay, j)
+		// Bind both production commands to the last independently saved head.
+		// After partial progress, require operator reconciliation before retry.
+		if head != j.Digest() {
+			return 0, "", errors.New("independent head mismatch")
+		}
+		if mode == "recover" {
+			if !j.HasPrefix(priorCount, priorDigest) {
+				return 0, "", errors.New("prior head mismatch")
+			}
+			err = postgres.RecoverAccountDeletions(ctx, target, name, id, head, j)
+		} else {
+			err = postgres.ApplyAccountDeletions(ctx, target, name, id, head, token, replay, j)
+		}
+		if err != nil {
+			return 0, "", err
+		}
+		return len(j.Owners()), j.Digest(), nil
 	}
 	if !strings.HasPrefix(ledger, "postgresql://") && !strings.HasPrefix(ledger, "postgres://") {
-		return errors.New("unsupported journal")
+		return 0, "", errors.New("unsupported journal")
 	}
 
-	return postgres.ReconcileAccountDeletions(ctx, target, ledger, name, id, head, token, replay)
+	return 0, "", postgres.ReconcileAccountDeletions(ctx, target, ledger, name, id, head, token, replay)
 }
 
 // Initialization is deliberately separate from replay and the daily job.

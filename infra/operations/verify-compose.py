@@ -23,6 +23,7 @@ assert {s['source'] for s in services['api']['secrets']} == {'runtime_url', 'ope
 assert {s['source'] for s in services['migrate']['secrets']} == {'migration_url'}
 assert services['migrate']['command'] == ['migrate']
 assert config['networks']['backend']['internal'] is True
+assert services['db']['healthcheck']['test'][1].endswith(' -d postgres')
 assert set(services['db']['networks']) == {'backend'}
 assert services['api']['read_only'] is True
 assert services['api']['tmpfs'] == ['/tmp:size=32m,mode=1777']

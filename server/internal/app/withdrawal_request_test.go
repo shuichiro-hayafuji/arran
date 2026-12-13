@@ -9,6 +9,7 @@ import (
 
 type withdrawalStoreFake struct{ ids []int64 }
 
+func (s *withdrawalStoreFake) AccountDeletionReady(context.Context) bool { return true }
 func (s *withdrawalStoreFake) WithdrawalStatus(_ context.Context, id int64) (bool, bool, error) {
 	s.ids = append(s.ids, id)
 	return false, false, nil

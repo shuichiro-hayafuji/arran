@@ -12,7 +12,7 @@ import (
 type WithdrawalRequestStore interface {
 	WithdrawalStatus(context.Context) (bool, bool, error)
 	RequestAccountDeletion(context.Context) error
-	WithdrawalAcceptanceEnabled() bool
+	WithdrawalAcceptanceEnabled(context.Context) bool
 }
 
 func (h *handler) getWithdrawalRequest(w http.ResponseWriter, r *http.Request) {
@@ -25,7 +25,7 @@ func (h *handler) getWithdrawalRequest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "unavailable", "申し込み状況を確認できません。")
 		return
 	}
-	enabled := h.withdrawalRequests.WithdrawalAcceptanceEnabled()
+	enabled := h.withdrawalRequests.WithdrawalAcceptanceEnabled(r.Context())
 	writeJSON(w, http.StatusOK, map[string]bool{"requested": requested, "deletion_requested": deletion, "accepting": enabled, "deletion_supported": enabled})
 }
 func (h *handler) putAccountDeletionRequest(w http.ResponseWriter, r *http.Request) {

@@ -25,8 +25,17 @@ def save(): file.write_text(json.dumps(data))
 if name == 'id': print('0')
 elif name == 'timeout': os.execvp(args[1], args[1:])
 elif name == 'flock':
-    try: fcntl.flock(int(args[-1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError: sys.exit(1)
+    deadline = time.monotonic()
+    if args[:2] == ['-w', '120']:
+        deadline += 2  # Short bounded deadline in the isolated test.
+    while True:
+        try:
+            fcntl.flock(int(args[-1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline: sys.exit(1)
+            (root/'waiting').touch()
+            time.sleep(.02)
 elif name == 'cat':
     if args == ['/proc/sys/kernel/random/uuid']: print(uuid.uuid4())
     else: os.execv('/bin/cat', ['cat'] + args)
@@ -39,7 +48,7 @@ elif name == 'aws':
     if source.name == 'release.txt': data['manifests'].append(source.read_text())
     save()
 elif name == 'systemctl':
-    unit = next((a for a in args if a.startswith('arran-withdrawal')), '')
+    unit = next((a for a in args if a.startswith(('arran-withdrawal','arran-deletion'))), '')
     if data.get('systemctl_unavailable'): sys.exit(1)
     units = data.setdefault('units', {})
     state = units.setdefault(unit, {'load': 'loaded', 'active': 'active', 'file': 'enabled'})
@@ -157,6 +166,12 @@ class ReleaseWorkflowTest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result
+
+    def test_deletion_failure_blocks_deployment_and_backup(self):
+        self.run_script('deploy.sh', 'initial')
+        (self.root/'state/deletion-blocked').touch()
+        self.run_script('deploy.sh', 'update', success=False)
+        self.run_script('backup.sh', success=False)
 
     def test_restore_cutover_rejects_unverified_evidence_and_blocks_deploy(self):
         self.run_script('deploy.sh', 'initial')
@@ -311,6 +326,23 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.run_script('backup.sh', success=False)
         self.run_script('deploy.sh', 'update')
         self.assertIn('API_IMAGE=release2\n', self.data()['manifests'][-1])
+
+    def test_daily_backup_waits_for_a_short_probe(self):
+        import time
+        self.run_script('deploy.sh', 'initial')
+        before = self.data()['upload_attempts']
+        with (self.root/'state/release.lock').open('w') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            proc = subprocess.Popen(['bash', str(self.root/'backup.sh')], env=self.env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            for _ in range(100):
+                if (self.root/'waiting').exists() or proc.poll() is not None:
+                    break
+                time.sleep(.02)
+        out, err = proc.communicate(timeout=15)
+        self.assertTrue((self.root/'waiting').exists())
+        self.assertEqual(proc.returncode, 0, out+err)
+        self.assertEqual(self.data()['upload_attempts'], before+3)
 
     def test_existing_untracked_schema_and_concurrent_release_fail_closed(self):
         self.change(schema=1)

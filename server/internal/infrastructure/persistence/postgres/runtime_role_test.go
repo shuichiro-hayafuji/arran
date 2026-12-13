@@ -236,9 +236,33 @@ func TestRuntimeRoleChecksMigrationsWithoutDDL(t *testing.T) {
 	if _, err := r.db.DB.ExecContext(ctx, "DELETE FROM users WHERE id=703"); err == nil {
 		t.Fatal("runtime deleted an account")
 	}
-	if err := r.RefreshWithdrawalBatchHealth(ctx); err != nil {
-		t.Fatal(err)
+	if err := r.RefreshWithdrawalBatchHealth(ctx); err == nil || r.AccountDeletionReady(ctx) {
+		t.Fatal("runtime may self-certify deletion scheduler")
 	}
+	exec("BEGIN; SET LOCAL search_path TO " + schema + "; INSERT INTO users(id,username,password_hash) VALUES(705,'deletion-test','synthetic'); UPDATE withdrawal_batch_health SET checked_at=now(); COMMIT")
+	owner705 := identity.WithUser(ctx, 705)
+	exec("REVOKE INSERT (deletion_requested) ON " + schema + ".withdrawal_requests FROM " + runtimeRole)
+	if r.AccountDeletionReady(ctx) || r.RequestAccountDeletion(owner705, 705) == nil {
+		t.Fatal("accepted deletion without permission")
+	}
+	exec("GRANT INSERT (deletion_requested) ON " + schema + ".withdrawal_requests TO " + runtimeRole)
+	if !r.AccountDeletionReady(ctx) {
+		t.Fatal("healthy deletion job not detected")
+	}
+	for _, stmt := range []struct{ seed, reset string }{
+		{"INSERT INTO admin_notifications(user_id,month,notification_type,consultation_count,consultation_limit,status,attempts,occurred_at,withdrawal_uncertain) VALUES(703,'2026-11','monthly_consultation_limit',1,1,'sending',1,now(),true)", "DELETE FROM admin_notifications WHERE user_id=703"},
+		{"INSERT INTO ai_consent_inflight(id,user_id,version) VALUES('offline-probe',703,'v1')", "DELETE FROM ai_consent_inflight WHERE user_id=703"},
+	} {
+		exec("BEGIN; SET LOCAL search_path TO " + schema + "; " + stmt.seed + "; COMMIT")
+		if r.AccountDeletionReady(ctx) || r.RequestAccountDeletion(owner705, 705) == nil {
+			t.Fatal("uncertain work for a different owner did not close intake")
+		}
+		exec("BEGIN; SET LOCAL search_path TO " + schema + "; " + stmt.reset + "; COMMIT")
+	}
+	if err := r.RequestAccountDeletion(owner705, 705); err != nil {
+		t.Fatalf("runtime deletion intake: %v", err)
+	}
+	exec("DELETE FROM " + schema + ".withdrawal_requests WHERE user_id=705")
 	// Each required privilege is independently necessary: PostgreSQL treats a
 	// comma-separated privilege list as an OR, not as an AND.
 	for _, p := range []struct{ privilege, table string }{

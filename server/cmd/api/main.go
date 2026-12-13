@@ -55,7 +55,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("initialize application: %v", err)
 	}
-	defer application.Close()
+	defer func() {
+		if err := application.Close(); err != nil {
+			log.Fatal("application drain failed")
+		}
+	}()
 	server := application.Server
 
 	go func() {
@@ -69,9 +73,10 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	if err := server.Shutdown(ctx); err != nil {
-		log.Printf("server shutdown: %v", err)
+		// Maintenance must distinguish an incomplete drain from a clean stop.
+		log.Fatal("HTTP shutdown did not complete")
 	}
 }

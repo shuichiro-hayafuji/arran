@@ -140,24 +140,6 @@ FROM ai_user_consents WHERE withdrawal_pending = TRUE;
 
 ### 退会の受付と日次バッチ
 
-**公開停止:** 進行中の全API処理を安全に排出する機構と、バックアップ復元後の独立証跡による退会状態の照合が未整備です。現行の API は `WITHDRAWAL_BATCH_ENABLED=true` でも新規受付を拒否します。以下はそれらを実装・検証した後の運用案であり、今は有効化しません。
+[退会とデータ削除の方針](../../docs/product/account-deletion.md)に従い、新規の明示的な削除申込だけを扱います。旧会員無効化用の `arran-withdrawal`、`arran-withdrawal-health` の timer と service は停止し、`WITHDRAWAL_BATCH_ENABLED=false` を維持してください。旧申込は削除へ変更しません。
 
-[退会とデータ削除の方針](../../docs/product/account-deletion.md)により、退会時にアカウントと関連データの削除も申し込みます。既存のタイマーは毎日15:00 UTC（日本時間の翌日0時）に従来の会員無効化とセッション失効を実行するためのものです。関連データを削除できないので有効にしないでください。旧申込を削除対象に変更したり、従来の完了時刻を削除完了の証明に使ったりしないでください。削除処理、本人別の復元照合、実行権限の検証が済むまで、以下の手順で受付を開始することはできません。
-
-`WITHDRAWAL_BATCH_ENABLED` の既定は `false` で、無効時はAPIが新規受付を拒否します。運用者は実際の監視・障害対応を整えた後、同じリリースの `withdrawal-batch.sh`、`withdrawal-health.sh` と両方の service・timer を配置し、rootで次を実行します。タイマーを導入しただけでDB権限や実行成功は証明されません。
-
-```bash
-install -m 0644 /opt/arran/arran-withdrawal.service /etc/systemd/system/
-install -m 0644 /opt/arran/arran-withdrawal.timer /etc/systemd/system/
-install -m 0644 /opt/arran/arran-withdrawal-health.service /etc/systemd/system/
-install -m 0644 /opt/arran/arran-withdrawal-health.timer /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable --now arran-withdrawal.timer arran-withdrawal-health.timer
-systemctl list-timers arran-withdrawal.timer
-```
-
-配置後に `deploy.env` の `WITHDRAWAL_BATCH_ENABLED=true` を設定して同一リリースのAPIを再作成します。APIとバッチは同じ設定・runtime権限を使います。初回の実行確認として `systemctl start arran-withdrawal.service` を行い、成功を確認します。ヘルスチェックはtimerの稼働とserviceの最終実行成功を毎分確認し、実行中・再起動待ち・未実行・失敗中は健康情報を更新しません。受付時は最近3分以内の確認、必要なDB権限と未解決処理の有無を検査しますが、これは過去の観測であり受付後の停止や翌日の実行成功を保証しません。`systemctl status arran-withdrawal.service arran-withdrawal-health.service` と `journalctl -u arran-withdrawal.service`、管理DBの `SELECT count(*) FROM withdrawal_requests WHERE completed_at IS NULL;` を確認し、未完了や失敗を放置しません。結果不明のAI送信が残る場合は安全な完了を判断できないため、自動削除せず管理者へ引き継ぎます。手動の `docker` 実行や停止中の環境、ホスト障害、全APIと古いバージョンの混在はこの説明だけでは制御できません。
-
-**復元注意:** 古いバックアップへの復元で申込・無効化・セッション失効が巻き戻る可能性があります。独立した真正な証跡を用いた照合・再適用は未実装です。照合できるまで復元先を公開しません。退会済みを復元元データから推測したり、古いAPIを混在させたりしないでください。
-
-退会完了後の再入会・再申し込みは未対応です。管理操作で会員を再有効化しても、過去の完了済み申込がある利用者の再申込は拒否し、既存の申込状態は残ります。独立証跡や履歴を消して再申込できる状態にしてはいけません。バッチの DB 処理はコンテナ内で最大4分に制限し、systemd の5分 timeout とは別に取消します。期限内に完了しなかった処理は成功と扱わず、記録を再確認し再試行します。
+[本番台帳の準備と日次処理](deletion-dynamo.md)に従い、`arran-deletion` と `arran-deletion-health` を導入します。初回検証は受付停止のまま行います。毎日日本時間0時の処理中はAPIが一時停止します。DBの復元手順は[削除と復元](account-deletion.md)を参照してください。処理前の申込の独立保全、通知、保存期限、実機・復元確認など公開前の条件を満たすまで `ACCOUNT_DELETION_ENABLED=false` を維持してください。

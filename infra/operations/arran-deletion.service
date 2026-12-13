@@ -1,0 +1,13 @@
+[Unit]
+Description=Arran account deletion batch
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/arran
+ExecStart=/opt/arran/deletion-maintenance.sh batch
+TimeoutStartSec=1200
+User=root
+UMask=0077

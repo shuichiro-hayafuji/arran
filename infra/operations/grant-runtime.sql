@@ -34,11 +34,16 @@ DO $$ BEGIN
   IF to_regclass('public.withdrawal_requests') IS NOT NULL THEN
     REVOKE INSERT, UPDATE, DELETE ON public.withdrawal_requests FROM arran_runtime;
     GRANT INSERT (user_id) ON public.withdrawal_requests TO arran_runtime;
+    IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.withdrawal_requests') AND attname='deletion_requested' AND NOT attisdropped) THEN
+      GRANT INSERT (deletion_requested) ON public.withdrawal_requests TO arran_runtime;
+    END IF;
     GRANT UPDATE (completed_at) ON public.withdrawal_requests TO arran_runtime;
   END IF;
   IF to_regclass('public.withdrawal_batch_health') IS NOT NULL THEN
     REVOKE INSERT, UPDATE, DELETE ON public.withdrawal_batch_health FROM arran_runtime;
-    GRANT UPDATE (checked_at) ON public.withdrawal_batch_health TO arran_runtime;
+    -- A table-level REVOKE alone does not remove the old column grant.
+    REVOKE UPDATE (checked_at) ON public.withdrawal_batch_health FROM arran_runtime;
+    UPDATE public.withdrawal_batch_health SET checked_at='epoch' WHERE singleton;
   END IF;
   IF to_regclass('public.withdrawal_v2_cancellations') IS NOT NULL THEN
     REVOKE INSERT, UPDATE, DELETE ON public.withdrawal_v2_cancellations FROM arran_runtime;
