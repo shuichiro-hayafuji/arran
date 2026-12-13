@@ -163,3 +163,10 @@ func (j *deletionJournal) append(ctx context.Context, owners []string) error {
 	j.owners, j.digest = expected, digest
 	return j.valid(ctx)
 }
+
+func (j *deletionJournal) Owners() []string                { return slices.Clone(j.owners) }
+func (j *deletionJournal) Digest() string                  { return j.digest }
+func (j *deletionJournal) Valid(ctx context.Context) error { return j.valid(ctx) }
+func (j *deletionJournal) Append(ctx context.Context, owners []string) error {
+	return j.append(ctx, owners)
+}

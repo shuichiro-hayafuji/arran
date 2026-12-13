@@ -81,6 +81,7 @@ class RestoreWorkflowTest(unittest.TestCase):
         self.assertEqual(calls[3][0], "pg_restore")
         self.assertIn("--no-acl", calls[3])
         self.assertFalse(any("GRANT CONNECT ON DATABASE arran_restore_fixture TO arran_runtime" in arg for call in calls for arg in call))
+        self.assertTrue(any("RESET arran.restore_token" in str(c) and "SET arran.recovery_candidate_id" in str(c) for c in calls))
         self.assertIn("OWNER postgres", create)
         self.assertIn("migrator has unsafe privileges", guard)
 
@@ -88,6 +89,7 @@ class RestoreWorkflowTest(unittest.TestCase):
         self.assertNotEqual(self.run_restore("replay").returncode, 0)
         calls = self.calls()
         self.assertTrue(any("SET arran.restore_token" in str(c) for c in calls))
+        self.assertFalse(any("SET arran.recovery_candidate_id" in str(c) for c in calls))
         self.assertTrue(any("ALLOW_CONNECTIONS false" in str(c) for c in calls[-2:]))
         self.assertFalse(any(c[0] == "psql" and "-c" not in c for c in calls))
 

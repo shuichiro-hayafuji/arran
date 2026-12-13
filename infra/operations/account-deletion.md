@@ -6,17 +6,17 @@
 
 1. 対象リリースのサブモジュールを含むソースから、配備先と同じOS・CPU向けに `server/` で `go build -o /tmp/account-deletion ./cmd/account-deletion` を実行する。成果物の由来とハッシュを確認し、管理者が復元ホストの `restore.sh` と同じディレクトリに `install -o root -g root -m 0700 /tmp/account-deletion /opt/arran/account-deletion` で配置する。通常のAPIコンテナには保守用の認証情報を渡さない。
 2. 移行039と `grant-runtime.sql` の適用後、元のDBの `SELECT ledger_id FROM public.account_deletion_binding WHERE singleton` で得た32桁の識別子を、バックアップとは別の管理領域に固定する。復元先から取得し直さない。移行前のバックアップは本人の照合に必要な情報が不足するため、この経路では使用できない。旧バックアップを移行しても別の識別子が発行される。
-3. アプリDBと同時に巻き戻らない独立したPostgreSQLを用意する。初回に限り台帳管理者が専用DBで `psql -X -v ledger_id="$ARRAN_DELETION_LEDGER_ID" -f deletion-journal.sql` を実行する。認証は管理用の接続設定を使う。復元や再実行時に再初期化しない。台帳専用のジョブロールには両表の SELECT と `deletion_journal_entries` の INSERT だけを許可する。APIには接続を許可しない。
+3. 本番向けには[独立したDynamoDBの削除台帳](deletion-dynamo.md)を使う。以下はPostgreSQLを独立台帳に使う場合だけの手順。初回に限り台帳管理者が専用DBで `psql -X -v ledger_id="$ARRAN_DELETION_LEDGER_ID" -f deletion-journal.sql` を実行する。認証は管理用の接続設定を使う。復元や再実行時に再初期化しない。台帳専用のジョブロールには両表の SELECT と `deletion_journal_entries` の INSERT だけを許可する。APIには接続を許可しない。
 4. 台帳の識別子・件数・最新ダイジェストを独立した変更履歴で保護する。台帳全体を古い状態に戻すと、連番とハッシュの検査だけでは検知できない。最新性が確認できないときは復旧を停止する。台帳の本人識別子も管理対象で、再照合に必要なバックアップが残る間に消してはいけない。保持期間と廃棄手順は公開前に確定する。
 
 ## 実行環境
 
-保守プロセスだけに以下を渡す。URLや認証情報は引数・ログ・deploy.envに書かない。ホストから内部DBへの専用経路を使い、DBポートを公開しない。台帳はセッションを固定するのでトランザクション単位の接続プールを経由しない。
+保守プロセスだけに以下を渡す。URLや認証情報は引数・ログ・deploy.envに書かない。ホストから内部DBへの専用経路を使い、DBポートを公開しない。PostgreSQL版の台帳はセッションを固定するのでトランザクション単位の接続プールを経由しない。
 
 | 環境変数 | 用途 |
 | --- | --- |
 | `ARRAN_DELETION_DATABASE_URL` | 対象DBに接続する移行者のURL。復元時は作成予定の候補DB名を指定する |
-| `ARRAN_DELETION_JOURNAL_URL` | 独立した台帳専用DBへのジョブ用URL |
+| `ARRAN_DELETION_JOURNAL_URL` | 本番向けは `dynamodb`。PostgreSQL版では台帳専用DBへのジョブ用URL |
 | `ARRAN_DELETION_LEDGER_ID` | 初回に固定した台帳識別子 |
 | `ARRAN_DELETION_EXPECTED_HEAD` | 復元時に必須。独立保管した最新記録と照合済みの台帳先頭の digest（小文字16進64桁）。復元したDBや未検証の台帳から自動設定しない |
 

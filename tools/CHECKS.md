@@ -10,6 +10,7 @@ Python 3標準ライブラリの `harness.py` を共通入口とする。ファ�
 | server | A-S01〜A-S05とB-S08のGo依存境界検査、Go format確認、serverとAgentそれぞれの `evidence_test` tag 付き vet・test、および tag なし server build。テストDB環境変数を除いて実行 |
 | infra | npm scriptsのbuild・lint・test、release／restore script の command double 回帰 |
 | recovery-roles | Docker の新規 PostgreSQL 16 を2台使い、隔離 DB での復元と移行者・運用者の権限を検査する。DynamoDB はテスト用の照合結果に置き換える。all には含めない |
+| deletion-dynamo | DockerでDynamoDB LocalとPostgreSQL 16を起動し、削除台帳の分割記録と復元時の再適用を検証。allには含めない |
 | deletion-restore | Docker上の独立したPostgreSQL 16を2台使い、物理削除、障害後の再実行、申込前のバックアップからの復元と再削除を確認する。allには含めない |
 | postgres-roles | `ARRAN_ROLE_TEST_DATABASE_URL` で指定した隔離PostgreSQLテストDBで、移行者とAPIユーザーの実行権限・スキーマ履歴を検証（テスト用ユーザーとスキーマを作成・削除できる管理ユーザーが必要） |
 | postgres | ARRAN_TEST_DATABASE_URLを必須として、PostgreSQL所有者・セッション統合テストと、実アプリ組立てによる退会受付の強制停止テストを実行 |

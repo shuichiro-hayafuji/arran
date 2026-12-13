@@ -45,17 +45,9 @@ func deletionPrefix(owners []string) string {
 // journal entry is irrevocable even if the target commit is lost. The next
 // run first replays every entry, including ones newer than the backup.
 func ReconcileAccountDeletions(ctx context.Context, targetURL, ledgerURL, name, ledgerID, expectedHead, token string, replay bool) error {
-	if !regexp.MustCompile("^[a-z][a-z0-9_]{0,62}$").MatchString(name) || strings.HasPrefix(name, "arran_restore_") != replay || !regexp.MustCompile("^[0-9a-f]{32}$").MatchString(ledgerID) {
+	if ledgerURL == "" || targetURL == ledgerURL {
 		return errUnsafeErasure
 	}
-	if targetURL == "" || ledgerURL == "" || targetURL == ledgerURL {
-		return errUnsafeErasure
-	}
-	db, err := sql.Open("pgx", targetURL)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
 	ledger, err := sql.Open("pgx", ledgerURL)
 	if err != nil {
 		return err
@@ -66,7 +58,31 @@ func ReconcileAccountDeletions(ctx context.Context, targetURL, ledgerURL, name, 
 		return err
 	}
 	defer j.close()
-	if replay && expectedHead != j.digest {
+	return ApplyAccountDeletions(ctx, targetURL, name, ledgerID, expectedHead, token, replay, j)
+}
+
+// DeletionJournal is held exclusively by the maintenance process until the
+// database commit returns. The caller owns the lock and must release it.
+type DeletionJournal interface {
+	Owners() []string
+	Digest() string
+	Append(context.Context, []string) error
+	Valid(context.Context) error
+}
+
+func ApplyAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expectedHead, token string, replay bool, j DeletionJournal) error {
+	if !regexp.MustCompile("^[a-z][a-z0-9_]{0,62}$").MatchString(name) || strings.HasPrefix(name, "arran_restore_") != replay || !regexp.MustCompile("^[0-9a-f]{32}$").MatchString(ledgerID) {
+		return errUnsafeErasure
+	}
+	if targetURL == "" || j == nil {
+		return errUnsafeErasure
+	}
+	db, err := sql.Open("pgx", targetURL)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if replay && expectedHead != j.Digest() {
 		return errUnsafeErasure
 	}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -90,7 +106,7 @@ func ReconcileAccountDeletions(ctx context.Context, targetURL, ledgerURL, name, 
 		return err
 	}
 	n, err := appliedPrefix(ctx, tx)
-	if err != nil || n != 39 {
+	if err != nil || (n != 39 && n != 40) {
 		return errUnsafeErasure
 	}
 	var prefix int
@@ -98,13 +114,14 @@ func ReconcileAccountDeletions(ctx context.Context, targetURL, ledgerURL, name, 
 	if err = tx.QueryRowContext(ctx, "SELECT applied_count,applied_digest FROM account_deletion_binding WHERE singleton AND ledger_id=$1 FOR UPDATE", ledgerID).Scan(&prefix, &digest); err != nil {
 		return err
 	}
-	if prefix < 0 || prefix > len(j.owners) || deletionPrefix(j.owners[:prefix]) != digest {
+	owners := j.Owners()
+	if prefix < 0 || prefix > len(owners) || deletionPrefix(owners[:prefix]) != digest {
 		return errUnsafeErasure
 	}
 	if err = checkErasureEffects(ctx, tx); err != nil {
 		return err
 	}
-	for _, owner := range j.owners {
+	for _, owner := range owners {
 		if err = eraseAccountRows(ctx, tx, owner, true); err != nil {
 			return err
 		}
@@ -138,12 +155,13 @@ func ReconcileAccountDeletions(ctx context.Context, targetURL, ledgerURL, name, 
 		// The primary transaction is still reversible. Do not commit the target
 		// until the independent journal has committed and verified its own write.
 		if len(pending) > 0 {
-			if err = j.append(ctx, pending); err != nil {
+			if err = j.Append(ctx, pending); err != nil {
 				return err
 			}
 		}
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE account_deletion_binding SET applied_count=$1,applied_digest=$2 WHERE singleton AND ledger_id=$3`, len(j.owners), deletionPrefix(j.owners), ledgerID)
+	owners = j.Owners()
+	result, err := tx.ExecContext(ctx, `UPDATE account_deletion_binding SET applied_count=$1,applied_digest=$2 WHERE singleton AND ledger_id=$3`, len(owners), deletionPrefix(owners), ledgerID)
 	if err != nil {
 		return err
 	}
@@ -153,7 +171,7 @@ func ReconcileAccountDeletions(ctx context.Context, targetURL, ledgerURL, name, 
 	if err = checkDeletionIsolation(ctx, tx, name); err != nil {
 		return err
 	}
-	if err = j.valid(ctx); err != nil {
+	if err = j.Valid(ctx); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -166,7 +184,7 @@ func checkDeletionIsolation(ctx context.Context, tx *sql.Tx, name string) error 
 	}
 	err := tx.QueryRowContext(ctx, `SELECT current_database()=$1 AND current_schema()='public'
  AND NOT has_database_privilege('arran_runtime',current_database(),'CONNECT')
- AND NOT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND backend_type='client backend')
+ AND NOT EXISTS(SELECT FROM pg_stat_activity WHERE datid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND pid<>pg_backend_pid())
  AND NOT EXISTS(SELECT FROM pg_prepared_xacts WHERE database=current_database())
  AND (SELECT string_agg(c.relname,',' ORDER BY c.relname COLLATE "C") FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE n.nspname='public' AND c.relkind='r' AND c.relpersistence='p')=$2

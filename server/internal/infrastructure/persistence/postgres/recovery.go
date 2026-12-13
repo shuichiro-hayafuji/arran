@@ -19,6 +19,49 @@ type RecoverySource interface {
 	Valid(context.Context) error
 }
 
+// CheckRecoveryCandidate is a read-only preflight before acquiring any
+// long-lived lease. All checks are repeated inside the recovery transaction.
+func CheckRecoveryCandidate(ctx context.Context, url string, m restoreevidence.RecoveryManifest) error {
+	db, err := openDatabase(ctx, url, checkSchema)
+	if err != nil {
+		return errEvidenceIntentUnknown
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return errEvidenceIntentUnknown
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, "SET LOCAL search_path=public,pg_temp"); err != nil || checkDeletionIsolation(ctx, tx, m.Database) != nil {
+		return errEvidenceIntentUnknown
+	}
+	return checkCandidateIdentity(ctx, tx, m)
+}
+
+func checkCandidateIdentity(ctx context.Context, tx *sql.Tx, m restoreevidence.RecoveryManifest) error {
+	fail := errEvidenceIntentUnknown
+	if _, err := tx.ExecContext(ctx, "SELECT pg_stat_clear_snapshot()"); err != nil {
+		return fail
+	}
+	var safe bool
+	err := tx.QueryRowContext(ctx, `SELECT current_database()=$1 AND current_database() ~ '^arran_restore_[a-z0-9_]+$'
+ AND current_user='arran_migrator' AND session_user=current_user
+ AND NOT has_database_privilege('arran_runtime',d.oid,'CONNECT')
+ AND d.datdba='postgres'::regrole AND NOT has_database_privilege(current_user,d.oid,'CREATE')
+ AND NOT EXISTS(SELECT 1 FROM pg_roles r WHERE r.rolcanlogin AND NOT r.rolsuper AND r.rolname <> current_user AND has_database_privilege(r.oid,d.oid,'CONNECT'))
+ AND NOT EXISTS(SELECT 1 FROM pg_roles member JOIN pg_roles inherited ON inherited.oid<>member.oid AND pg_has_role(member.oid,inherited.oid,'MEMBER') WHERE member.rolname IN ('arran_migrator','arran_runtime'))
+ AND NOT EXISTS(SELECT 1 FROM pg_prepared_xacts WHERE database=current_database())
+ AND NOT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datid=d.oid AND pid<>pg_backend_pid())
+ AND NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname IN ('arran_runtime','arran_migrator') AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls))
+ AND EXISTS (SELECT FROM pg_db_role_setting WHERE setdatabase=d.oid AND setrole=0
+             AND ('arran.recovery_candidate_id=' || $3::text)=ANY(setconfig))
+ FROM pg_database d WHERE d.datname=current_database() AND d.oid=$2::oid`, m.Database, m.DatabaseOID, m.CandidateID).Scan(&safe)
+	if err != nil || !safe {
+		return fail
+	}
+	return nil
+}
+
 // ApplyIsolatedRecovery never grants CONNECT or starts the app. Any error means
 // the candidate stays offline, including when a commit response was lost.
 func ApplyIsolatedRecovery(ctx context.Context, url, journalURL string, source RecoverySource) error {
@@ -40,11 +83,19 @@ func ApplyIsolatedRecovery(ctx context.Context, url, journalURL string, source R
 		return fail
 	}
 	defer journal.close()
-	if journal.digest != m.DeletionHead {
+	return ApplyRecoveryWithJournal(ctx, url, source, m, journal)
+}
+
+// ApplyRecoveryWithJournal requires the caller to hold both leases until
+// the candidate has committed and both witnesses have been rechecked.
+func ApplyRecoveryWithJournal(ctx context.Context, url string, source RecoverySource, m restoreevidence.RecoveryManifest, journal DeletionJournal) error {
+	fail := errEvidenceIntentUnknown
+	if source == nil || journal == nil || journal.Digest() != m.DeletionHead {
 		return fail
 	}
+	owners := journal.Owners()
 	known := map[string]bool{}
-	for _, id := range journal.owners {
+	for _, id := range owners {
 		known[id] = true
 	}
 	for _, o := range m.Owners {
@@ -79,29 +130,15 @@ func ApplyIsolatedRecovery(ctx context.Context, url, journalURL string, source R
 		return fail
 	}
 	check := func() error {
-		if checkDeletionIsolation(ctx, tx, m.Database) != nil || checkErasureEffects(ctx, tx) != nil || journal.valid(ctx) != nil {
+		if checkDeletionIsolation(ctx, tx, m.Database) != nil || checkErasureEffects(ctx, tx) != nil || journal.Valid(ctx) != nil {
 			return fail
 		}
 		var matched bool
-		if tx.QueryRowContext(ctx, "SELECT ledger_id=$1 AND applied_count=$2 AND applied_digest=$3 FROM account_deletion_binding WHERE singleton", m.DeletionLedgerID, len(journal.owners), deletionPrefix(journal.owners)).Scan(&matched) != nil || !matched {
+		if tx.QueryRowContext(ctx, "SELECT ledger_id=$1 AND applied_count=$2 AND applied_digest=$3 FROM account_deletion_binding WHERE singleton", m.DeletionLedgerID, len(owners), deletionPrefix(owners)).Scan(&matched) != nil || !matched {
 			return fail
 		}
 
-		if _, err := tx.ExecContext(ctx, "SELECT pg_stat_clear_snapshot()"); err != nil {
-			return fail
-		}
-		var safe bool
-		err := tx.QueryRowContext(ctx, `SELECT current_database()=$1 AND current_database() ~ '^arran_restore_[a-z0-9_]+$'
- AND current_user='arran_migrator' AND session_user=current_user
- AND NOT has_database_privilege('arran_runtime',d.oid,'CONNECT')
- AND d.datdba='postgres'::regrole AND NOT has_database_privilege(current_user,d.oid,'CREATE')
- AND NOT EXISTS(SELECT 1 FROM pg_roles r WHERE r.rolcanlogin AND NOT r.rolsuper AND r.rolname <> current_user AND has_database_privilege(r.oid,d.oid,'CONNECT'))
- AND NOT EXISTS(SELECT 1 FROM pg_roles member JOIN pg_roles inherited ON inherited.oid<>member.oid AND pg_has_role(member.oid,inherited.oid,'MEMBER') WHERE member.rolname IN ('arran_migrator','arran_runtime'))
- AND NOT EXISTS(SELECT 1 FROM pg_prepared_xacts WHERE database=current_database())
- AND NOT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datid=d.oid AND pid<>pg_backend_pid())
- AND NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname IN ('arran_runtime','arran_migrator') AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls))
- FROM pg_database d WHERE d.datname=current_database() AND d.oid=$2::oid`, m.Database, m.DatabaseOID).Scan(&safe)
-		if err != nil || !safe || source.Valid(ctx) != nil {
+		if checkCandidateIdentity(ctx, tx, m) != nil || source.Valid(ctx) != nil {
 			return fail
 		}
 		return nil
@@ -116,7 +153,7 @@ func ApplyIsolatedRecovery(ctx context.Context, url, journalURL string, source R
 	if err != nil || !reflect.DeepEqual(m, after) || check() != nil {
 		return fail
 	}
-	if tx.Commit() != nil || source.Valid(ctx) != nil || journal.valid(ctx) != nil {
+	if tx.Commit() != nil || source.Valid(ctx) != nil || journal.Valid(ctx) != nil {
 		return fail
 	}
 	return nil
@@ -149,8 +186,12 @@ func applyRecoveryTx(ctx context.Context, tx *sql.Tx, m restoreevidence.Recovery
 		}
 	}
 	var replay bool
-	if tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM restore_candidate_runs)").Scan(&replay) != nil {
+	var expectedCount int64
+	if tx.QueryRowContext(ctx, "SELECT count(*),count(*) FILTER (WHERE candidate_id=$1)>0 FROM restore_candidate_runs", m.CandidateID).Scan(&expectedCount, &replay) != nil {
 		return fail
+	}
+	if !replay {
+		expectedCount++
 	}
 	check := func(final bool) error {
 		var ok bool
@@ -163,7 +204,7 @@ func applyRecoveryTx(ctx context.Context, tx *sql.Tx, m restoreevidence.Recovery
  AND NOT EXISTS(SELECT 1 FROM ai_user_consents WHERE granted_version IS NOT NULL OR withdrawal_pending OR consent_generation<=0)
  AND (SELECT count(*) FROM ai_user_consents)=$1
  AND EXISTS(SELECT 1 FROM withdrawal_batch_health WHERE singleton AND checked_at='epoch')
- AND (SELECT count(*) FROM restore_candidate_runs)=1 AND EXISTS(SELECT 1 FROM restore_candidate_runs WHERE run_id=$2 AND candidate_id=$3 AND ledger_id=$4 AND head_generation=$5 AND head_digest=$6 AND plan_digest=$7)`, len(m.Owners), m.RunID, m.CandidateID, m.Head.LedgerID, int64(m.Head.Generation), m.Head.Digest, digest).Scan(&ok) != nil || !ok {
+ AND (SELECT count(*) FROM restore_candidate_runs)=$8 AND EXISTS(SELECT 1 FROM restore_candidate_runs WHERE offline_recovery AND run_id=$2 AND candidate_id=$3 AND ledger_id=$4 AND head_generation=$5 AND head_digest=$6 AND plan_digest=$7)`, len(m.Owners), m.RunID, m.CandidateID, m.Head.LedgerID, int64(m.Head.Generation), m.Head.Digest, digest, expectedCount).Scan(&ok) != nil || !ok {
 				return fail
 			}
 		}
@@ -217,7 +258,7 @@ func applyRecoveryTx(ctx context.Context, tx *sql.Tx, m restoreevidence.Recovery
 			return fail
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO restore_candidate_runs(run_id,candidate_id,ledger_id,head_generation,head_digest,plan_digest) VALUES($1,$2,$3,$4,$5,$6)`, m.RunID, m.CandidateID, m.Head.LedgerID, int64(m.Head.Generation), m.Head.Digest, digest); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO restore_candidate_runs(run_id,candidate_id,ledger_id,head_generation,head_digest,plan_digest,offline_recovery) VALUES($1,$2,$3,$4,$5,$6,true)`, m.RunID, m.CandidateID, m.Head.LedgerID, int64(m.Head.Generation), m.Head.Digest, digest); err != nil {
 		return fail
 	}
 	if _, err = tx.ExecContext(ctx, "SET CONSTRAINTS ALL IMMEDIATE"); err != nil {

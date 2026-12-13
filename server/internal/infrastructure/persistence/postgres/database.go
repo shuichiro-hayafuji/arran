@@ -60,6 +60,7 @@ var migrations = []struct {
 	{version: 37, file: "037_ai_consent_generation.sql"},
 	{version: 38, file: "038_account_deletion.sql"},
 	{version: 39, file: "039_account_deletion_binding.sql"},
+	{version: 40, file: "040_offline_recovery_history.sql"},
 }
 
 func openDatabase(ctx context.Context, url string, prepare func(context.Context, *sql.DB) error) (*database, error) {

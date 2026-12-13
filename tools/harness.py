@@ -13,10 +13,12 @@ from mobile_architecture import check_mobile_architecture
 from server_architecture import check_server_architecture
 
 ROOT = Path(__file__).resolve().parent.parent
-SCOPES = ("docs", "mobile", "server", "infra", "postgres", "postgres-roles", "all", "mobile-architecture", "deletion-restore", "recovery-roles")
+SCOPES = ("docs", "mobile", "server", "infra", "postgres", "postgres-roles", "all", "mobile-architecture", "deletion-restore", "recovery-roles", "deletion-dynamo")
 
 
 def commands(scope):
+    if scope == "deletion-dynamo":
+        return [(".", [sys.executable, "tools/check_deletion_dynamo.py"])]
     if scope == "deletion-restore":
         return [(".", [sys.executable, "tools/check_deletion_restore.py"])]
     if scope == "mobile":
@@ -142,12 +144,14 @@ def main(argv=None):
             print("[NOT RUN] PostgreSQL integration; use postgres scope", flush=True)
         env = os.environ.copy()
         # Ignore both inherited and go env -w persisted build tags.
-        if scope in ("server", "postgres", "postgres-roles"):
+        if scope in ("server", "postgres", "postgres-roles", "deletion-dynamo"):
             env["GOENV"] = "off"
             env["GOFLAGS"] = ""
         required_url = {"postgres": "ARRAN_TEST_DATABASE_URL",
                         "postgres-roles": "ARRAN_ROLE_TEST_DATABASE_URL"}.get(scope)
-        for key in ("ARRAN_TEST_DATABASE_URL", "ARRAN_ROLE_TEST_DATABASE_URL", "ARRAN_RECOVERY_ROLE_TEST_DATABASE_URL", "ARRAN_RECOVERY_ROLE_TEST_JOURNAL_URL"):
+        for key in ("ARRAN_TEST_DATABASE_URL", "ARRAN_ROLE_TEST_DATABASE_URL", "ARRAN_RECOVERY_ROLE_TEST_DATABASE_URL", "ARRAN_RECOVERY_ROLE_TEST_JOURNAL_URL", "ARRAN_RECOVERY_ROLE_TEST_CONTAINER",
+                    "ARRAN_DELETION_TEST_ENDPOINT", "ARRAN_DELETION_TEST_PG", "ARRAN_DELETION_TEST_ID",
+                    "ARRAN_DELETION_TEST_OWNER", "ARRAN_DELETION_TEST_TOKEN"):
             if key != required_url:
                 env.pop(key, None)
         if required_url and not args.dry_run and not env.get(required_url):

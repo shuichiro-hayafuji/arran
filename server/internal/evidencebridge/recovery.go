@@ -18,7 +18,9 @@ type RecoverySource struct {
 	lease    *evidenceauthority.Lease
 }
 
-func OpenRecovery(ctx context.Context, raw io.Reader, pin string, credentials io.Reader) (*RecoverySource, error) {
+type RecoveryManifest = restoreevidence.RecoveryManifest
+
+func OpenRecovery(ctx context.Context, raw io.Reader, pin string, credentials io.Reader, distinctFrom string, preflight func(RecoveryManifest) error) (*RecoverySource, error) {
 	fail := evidenceauthority.ErrUnconfirmed
 	data, err := io.ReadAll(io.LimitReader(raw, restoreevidence.MaxManifestBytes+1))
 	if err != nil {
@@ -35,7 +37,7 @@ func OpenRecovery(ctx context.Context, raw io.Reader, pin string, credentials io
 	}
 	b, err := io.ReadAll(io.LimitReader(credentials, 65537))
 	defer clear(b)
-	if err != nil || len(b) > 65536 || json.Unmarshal(b, &session) != nil || session.Version != 1 {
+	if err != nil || len(b) > 65536 || json.Unmarshal(b, &session) != nil || session.Version != 1 || session.AccessKeyID == distinctFrom || preflight == nil || preflight(m) != nil {
 		return nil, fail
 	}
 	provider := aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {

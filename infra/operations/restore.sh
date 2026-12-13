@@ -43,7 +43,7 @@ ARRAN_DELETION_RESTORE_TOKEN=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 [[ "$ARRAN_DELETION_RESTORE_TOKEN" =~ ^[0-9a-f]{32}$ ]] || exit 1
 dc exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c "ALTER DATABASE $2 SET arran.restore_token = '$ARRAN_DELETION_RESTORE_TOKEN'"
 ./account-deletion replay "$2"
-dc exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c "ALTER DATABASE $2 RESET arran.restore_token"
+dc exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c "ALTER DATABASE $2 RESET arran.restore_token; ALTER DATABASE $2 SET arran.recovery_candidate_id = '$ARRAN_DELETION_RESTORE_TOKEN'"
 dc exec -T db psql -X -v ON_ERROR_STOP=1 -U arran_migrator -d "$2" < grant-runtime.sql
 dc exec -T db psql -X -v ON_ERROR_STOP=1 -U arran_migrator -d "$2" -c 'SELECT version, applied_at FROM schema_migrations ORDER BY version'
 dc exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c "DO \$guard\$ BEGIN IF has_database_privilege('arran_runtime', '$2', 'CONNECT') THEN RAISE EXCEPTION 'runtime gained database CONNECT'; END IF; END \$guard\$"

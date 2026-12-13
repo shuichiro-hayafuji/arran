@@ -30,6 +30,7 @@ DEPENDENCY_EXCEPTIONS = ()
 ALLOWED_INTERNAL = {
     "internal/agentadapter": {"internal/domain"},
 	"internal/app": {
+		"internal/deletionledger",
 		"internal/agentadapter",
 		"internal/evidencebridge",
 		"internal/application",
@@ -51,6 +52,7 @@ ALLOWED_INTERNAL = {
     "internal/domain": set(),
     "internal/restoreevidence": set(),
     "internal/evidenceauthority": set(),
+    "internal/deletionledger": set(),
     "internal/evidenceflow": {"internal/restoreevidence"},
     "internal/evidencebridge": {"internal/evidenceauthority", "internal/evidenceflow", "internal/restoreevidence"},
     "internal/handler": {"internal/application", "internal/consultation", "internal/domain"},

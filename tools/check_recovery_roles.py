@@ -8,7 +8,7 @@ from check_deletion_restore import ROOT, cluster, sql
 
 def main():
     with ExitStack() as stack:
-        _, target = cluster(stack)
+        host, target = cluster(stack)
         journal, ledger = cluster(stack)
         sql(journal, "postgres", (ROOT / "infra/operations/deletion-journal.sql").read_text(),
             "-v", "ledger_id=" + "a" * 32)
@@ -24,6 +24,7 @@ def main():
                         "^TestRecoveryMigrator$", "./internal/infrastructure/persistence/postgres"],
                        cwd=ROOT / "server", check=True,
                        env={**os.environ, "GOFLAGS": "", "GOENV": "off",
+                            "ARRAN_RECOVERY_ROLE_TEST_CONTAINER": host,
                             "ARRAN_RECOVERY_ROLE_TEST_DATABASE_URL": target + "postgres?sslmode=disable",
                             "ARRAN_RECOVERY_ROLE_TEST_JOURNAL_URL": ledger + "postgres?sslmode=disable"})
 

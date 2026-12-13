@@ -103,3 +103,5 @@ PostgreSQLは一つのまま利用するが、テーブルの論理的な所有�
 ## CSV取込管理の保存境界
 
 Issue #34は既存transactionsへeffective列と有効読取viewを加え、取込全行evidenceとimmutable監査を保存する。ApplicationのImportManagementRepositoryは履歴・版付き訂正/取消・結果照会を担当し、金融計算をしない。consultation所有のDataChangeRepositoryは銀行操作の方向と前後tripletだけを読む。production composition rootはrepoを両portへ注入する。金融保留は既存chat receipt/28秒期限とSaveChatTurnのtxに接続し、新worker/queueやledgerを作らない。保留対象のローカルowner/ref→transaction FKは通常CSV tripletの二重提示を除外するために必要で、銀行識別子をモデルへ追加しない。詳細は[取込管理](../../server/docs/csv-import-management.md)。
+
+削除用の保守コマンドは `internal/app` で接続先を選ぶ。`internal/deletionledger` がDynamoDBへの接続・追記・排他を担い、PostgreSQL側は `DeletionJournal` を通して履歴を照合する。通常APIに台帳の認証情報を渡さない。既存の同意証跡と削除台帳は別のテーブルで管理する。

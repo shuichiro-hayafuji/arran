@@ -266,7 +266,7 @@ func TestWithdrawalV2PreparationSourceMigration(t *testing.T) {
 	if _, err = r.db.DB.ExecContext(ctx, `ALTER TABLE evidence_intents DROP COLUMN preparation_source`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = r.db.DB.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version IN (25,26,27,28,29,30,31,32,33,34,35,36,37,38,39)`); err != nil {
+	if _, err = r.db.DB.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version IN (25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40)`); err != nil {
 		t.Fatal(err)
 	}
 	p := withdrawalV2Payload{OwnerID: owner, LedgerID: "0123456789abcdef0123456789abcdef", OperationID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: "withdrawal_requested", RequestedAt: "2020-01-01T00:00:00Z"}
