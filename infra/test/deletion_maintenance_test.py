@@ -1,5 +1,6 @@
 """Run the host job with no Docker daemon, AWS identity, or real database."""
 import base64
+import configparser
 import hashlib
 import io
 import struct
@@ -305,6 +306,15 @@ class AdmissionTest(unittest.TestCase):
             keys = [a.args[0][a.args[0].index('--key') + 1] for a in call.call_args_list]
             self.assertEqual(len(set(keys)), 4)
             self.assertEqual(len({k[:-37] for k in keys}), 1)
+
+    def test_socket_creation_does_not_require_host_user_for_container_uid(self):
+        unit = configparser.ConfigParser()
+        unit.read(OPS / 'arran-admission.socket')
+        socket = unit['Socket']
+        self.assertEqual(socket['SocketUser'], 'root')
+        self.assertEqual(socket['SocketMode'], '0600')
+        self.assertEqual(socket['ListenStream'], '/opt/arran/run/deletion/admission.sock')
+        self.assertEqual(socket['ExecStartPost'], '/usr/bin/chown 10001 ' + socket['ListenStream'])
 
     def test_uid_frame_and_command_validation(self):
         with patch.object(admission.socket, 'SO_PEERCRED', 17, create=True), patch.object(job, 'provider_credentials') as creds:
