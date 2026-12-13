@@ -27,6 +27,12 @@ ADMISSION_PROVIDER = Path('secrets/admission-credentials')
 
 
 def pending(ledger, user=None):
+    rows, inactive = _pending_rows(ledger, user)
+    job.require(not inactive)
+    return rows
+
+
+def _pending_rows(ledger, user=None):
     # Never accept operator credentials, a DB address, SQL or S3 paths from
     # the caller. Even a forged request cannot create a DB row here.
     query = """BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
@@ -46,15 +52,18 @@ WHERE w.deletion_requested AND w.completed_at IS NULL"""
     lines = result.stdout.splitlines()
     job.require(lines and lines[0] == ledger)
     rows = []
+    inactive = False
     for line in lines[1:]:
         # Match the Go batch set. Never silently omit an inactive owner
         # until after API shutdown, when recovery would see the same gap.
         active, _, request = line.partition(' ')
-        job.require(active == 't')
         match = REQUEST.fullmatch(request)
-        job.require(match)
-        rows.append(match.groups())
-    return rows
+        job.require(match and active in ('t', 'f'))
+        if active == 'f':
+            inactive = True
+        else:
+            rows.append(match.groups())
+    return rows, inactive
 
 
 def put_verified(env, bucket, key, body, checksum):
@@ -111,12 +120,18 @@ def secure_directory():
 
 
 def preserve(ledger, env, mode, request=None):
-    job.require(mode in ('confirm', 'repair', 'verify') and (mode == 'confirm') == (request is not None))
+    job.require(mode in ('confirm', 'repair', 'recover', 'verify') and (mode == 'confirm') == (request is not None))
     secure_directory()
     fd = os.open(DIRECTORY, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        rows = pending(ledger, request[0] if request is not None else None)
+        # Only the online sweeper may finish preserving unrelated requests
+        # before failing closed. Recovery must validate the entire set first.
+        inactive = False
+        if mode == 'repair':
+            rows, inactive = _pending_rows(ledger)
+        else:
+            rows = pending(ledger, request[0] if request is not None else None)
         if mode == 'confirm':
             job.require(request and rows == [request])
         h = hashlib.sha256()
@@ -126,6 +141,7 @@ def preserve(ledger, env, mode, request=None):
                 os.fsync(fd)
                 writes += 1
             h.update(f'{owner} {at}\n'.encode('ascii'))
+        job.require(not inactive)
         return h.hexdigest()
     finally:
         os.close(fd)

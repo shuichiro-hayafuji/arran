@@ -264,12 +264,13 @@ class AdmissionTest(unittest.TestCase):
         return json.dumps(dict(VersionId='version', ChecksumSHA256=checksum, ServerSideEncryption='AES256'))
 
     def test_only_same_committed_request_gets_one_receipt(self):
-        with patch.object(admission, 'pending') as rows, patch.object(job, 'call', side_effect=self.upload) as upload:
-            for rows.return_value in ([], [('2', *self.request[1:])], [('1', 'c'*32, self.request[2])],
-                                      [(*self.request[:2], self.request[2].replace('123', '234'))]):
+        with patch.object(admission, '_pending_rows') as snapshot, patch.object(job, 'call', side_effect=self.upload) as upload:
+            for rows in ([], [('2', *self.request[1:])], [('1', 'c'*32, self.request[2])],
+                         [(*self.request[:2], self.request[2].replace('123', '234'))]):
+                snapshot.return_value = rows, False
                 with self.assertRaises(ValueError):
                     admission.preserve(self.ledger, {}, 'confirm', self.request)
-            rows.return_value = [self.request]
+            snapshot.return_value = [self.request], False
             with self.assertRaises(ValueError):
                 admission.preserve(self.ledger, {}, 'verify')
             upload.assert_not_called()
@@ -285,7 +286,7 @@ class AdmissionTest(unittest.TestCase):
             upload.assert_called_once()
 
     def test_unknown_response_and_bad_version_never_count_as_success(self):
-        with patch.object(admission, 'pending', return_value=[self.request]), patch.object(job, 'call') as call:
+        with patch.object(admission, '_pending_rows', return_value=([self.request], False)), patch.object(job, 'call') as call:
             def upload(*args, **kwargs):
                 data = json.loads(self.upload(*args, **kwargs))
                 if call.call_count == 1:
@@ -349,13 +350,24 @@ class AdmissionTest(unittest.TestCase):
             admission.probe_write(self.ledger, {})
         self.assertFalse(list(self.directory.iterdir()))
 
-    def test_inactive_owner_defers_repair_before_any_upload(self):
-        with patch.object(admission.subprocess, 'run') as run, patch.object(job, 'call') as upload:
-            run.return_value.stdout = self.ledger + '\nt ' + ' '.join(self.request) + '\nf ' + ' '.join(self.request) + '\n'
-            with self.assertRaises(ValueError):
-                admission.preserve(self.ledger, {}, 'repair')
+    def test_repair_preserves_active_owner_but_blocks_mixed_set(self):
+        with patch.object(admission.subprocess, 'run') as run, patch.object(job, 'call', side_effect=self.upload) as upload:
+            inactive = 'f 2 ' + 'a'*32 + ' ' + self.request[2]
+            active = 't ' + ' '.join(self.request)
+            run.return_value.stdout = self.ledger + '\n' + inactive + '\n' + active + '\n'
+            for mode in ('verify', 'recover', 'confirm'):
+                with self.assertRaises(ValueError):
+                    admission.preserve(self.ledger, {}, mode, self.request if mode == 'confirm' else None)
             upload.assert_not_called()
             self.assertNotIn('AND u.is_active', run.call_args.kwargs['input'])
+            for _ in range(2):
+                with self.assertRaises(ValueError):
+                    admission.preserve(self.ledger, {}, 'repair')
+                upload.assert_called_once()
+            run.return_value.stdout = self.ledger + '\n' + active + '\n'
+            self.assertEqual(admission.preserve(self.ledger, {}, 'verify'),
+                             hashlib.sha256((' '.join(self.request[1:]) + '\n').encode()).hexdigest())
+            upload.assert_called_once()
 
     def test_admission_provider_is_required_without_job_fallback(self):
         binding = self.directory / 'binding.json'

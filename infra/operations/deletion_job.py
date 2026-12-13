@@ -172,7 +172,7 @@ def execute(mode, database, address):
         # An in-flight request can commit during the initial drain. A manual
         # recovery may seal it only after authorization on this same DB.
         prior['ARRAN_DELETION_SEALED_REQUESTS'] = deletion_admission.preserve(
-            binding['LedgerId'], env, 'repair' if mode == 'recover' else 'verify')
+            binding['LedgerId'], env, 'recover' if mode == 'recover' else 'verify')
     if mode != 'probe':
         require(ipaddress.IPv4Address(address).is_private)
         token = ''
