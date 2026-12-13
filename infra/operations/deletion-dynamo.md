@@ -109,3 +109,63 @@ APIだけに `run/deletion` を読み取り専用でマウントする。既存�
 2. 各版を `get-object --version-id` と `--checksum-mode ENABLED` で取得し、暗号化・内容・SHA256・キー・バージョンと元ホストの受領記録を照合する。確認用の `probes/` は形式と内容が正しいものだけ除外する。異なるキーで本文が同一の再送は1件と数える。同じ本人識別子に異なる時刻、同じキーの複数版、削除マーカー、欠落、未知の形式、出所不明の記録があれば停止する。
 3. 処理済みの本人識別子は台帳に照らして再削除を確認する。未処理分は元DBと復元候補DBで明示申込の本人識別子と時刻を双方向に照合する。バックアップ取得後の申込が復元候補に存在しない場合も、公開と自動削除を禁止する。S3だけから申込を作成せず、旧申込を変換しない。最新の元DBと独立記録から整合性を確認できる候補を用意し直す。元DBや証跡を失って照合できない場合も停止を維持する。
 4. 公開前に一覧と独立headの最新性を再確認する。同意撤回と未確定の外部送信の照合も必要で、申込照合だけで `restore-cutover.sh` の停止を解除しない。
+
+### 読み取り専用の照合コマンド
+
+上記の停止と隔離を確認し、復元候補へ削除台帳を再適用した後に実行する。運用者のAWS CLI v2認証に、対象バケットの `s3:ListBucketVersions` と対象プレフィックスの `s3:GetObjectVersion` が必要となる。権限不足なら停止する。APIやジョブの認証は使わない。
+
+新しい検査専用ディレクトリを作る。入力は検査を行う本人の所有とし、ディレクトリは0700、通常ファイルは0600にする。シンボリックリンクやハードリンクを使わない。受領記録は元ホストの `state/deletion-receipts/` の内容全体を、安全に取得した複製から転記する。欠落や未知のファイルは除外してはならない。検査用の複製は管理対象として保護し、ログやリポジトリに残さない。
+
+```bash
+set -eu
+umask 077
+audit_dir=$(mktemp -d)
+audit_dir=$(cd "$audit_dir" && pwd -P)
+mkdir "$audit_dir/receipts"
+cp -R "$verified_receipt_copy"/. "$audit_dir/receipts/"
+```
+
+`review.json` は独立照合済みのheadと全履歴、復元時に別途保管した候補の識別情報から作る。次の例では `verified.json` にバケット名、所有AWSアカウント番号（12桁の文字列）、台帳ID、DynamoDB形式のhead、承認対象の復元先DB名 `CandidateDatabase`、復元時に発行した小文字16進32桁の `CandidateID` とDBのOID `CandidateOID`（整数1〜4294967295）を保存し、`owners.json` に連番順の本人識別子をJSON配列で保存してある。削除済みが0件なら空配列を使う。元DB、復元候補、検査対象の申込オブジェクトから削除済みの一覧を推測しない。コマンドは台帳の連番順にdigestを再計算し、両DBの適用件数と適用済み識別子のハッシュも検査する。独立照合の真正性は別途確認する。
+
+```bash
+jq -e --slurpfile owners owners.json '
+  if ($owners | length) != 1 then error("invalid owner inventory") else
+  {Bucket, AccountId, LedgerId, CandidateDatabase, CandidateID, CandidateOID,
+   Position: (.Head.position.N | tonumber),
+   Digest: .Head.digest.S, DeletedOwners: $owners[0]} end' verified.json > "$audit_dir/review.json"
+```
+
+書き込みを停止した元DBと隔離済みの復元候補DBに対し、次のSQLを読み取り権限のある保守用接続から実行する。接続先はあらかじめ照合したPostgreSQLのサービス設定を使う。元DBは `arran` とし、`source.json` の `CandidateID` と `CandidateOID` はいずれもJSONのnullとする。候補は `arran_restore_` で始まる別DBとする。`candidate.json` の `Database`、`CandidateID`、`CandidateOID` のすべてが事前確認した値と一致することを要求する。候補の抽出結果から承認値を作らない。候補IDは接続時の設定に依存せず、DB全体の設定を読む。両DBとも `arran_runtime` にCONNECT権限が残っていれば抽出結果は空になり、検査を通過できない。無効化済みの会員や所有者不明の申込を除外せず、該当すれば検査を失敗させる。
+
+```bash
+cat > "$audit_dir/snapshot.sql" <<'SQL'
+BEGIN READ ONLY;
+SELECT json_build_object(
+  'Database', current_database(), 'LedgerId', ledger_id,
+  'CandidateOID', CASE WHEN current_database() <> 'arran' THEN d.oid::bigint END,
+  'CandidateID', (
+    SELECT substr(setting, length('arran.recovery_candidate_id=') + 1)
+    FROM pg_catalog.pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) AS entry(setting)
+    WHERE s.setdatabase=d.oid AND s.setrole=0
+      AND starts_with(setting, 'arran.recovery_candidate_id=')
+  ),
+  'AppliedCount', applied_count, 'AppliedDigest', applied_digest,
+  'Pending', COALESCE((
+    SELECT json_agg(json_build_object(
+      'OwnerId', CASE WHEN u.is_active THEN u.evidence_owner_id END,
+      'RequestedAt', to_char(w.requested_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+    ) ORDER BY w.user_id)
+    FROM public.withdrawal_requests w LEFT JOIN public.users u ON u.id=w.user_id
+    WHERE w.deletion_requested AND w.completed_at IS NULL
+  ), '[]'::json)
+) FROM public.account_deletion_binding CROSS JOIN pg_catalog.pg_database d
+WHERE singleton AND d.datname=current_database()
+  AND NOT has_database_privilege('arran_runtime',d.oid,'CONNECT');
+COMMIT;
+SQL
+PGSERVICE=original psql -XAtq -v ON_ERROR_STOP=1 -f "$audit_dir/snapshot.sql" > "$audit_dir/source.json"
+PGSERVICE=isolated_candidate psql -XAtq -v ON_ERROR_STOP=1 -f "$audit_dir/snapshot.sql" > "$audit_dir/candidate.json"
+python3 -I /opt/arran/audit_deletion_requests.py "$audit_dir"
+```
+
+コマンドは東京リージョンの対象バケットの所有者を指定し、申込プレフィックスの全版をページごとに確認する。取得した版の照合後、全版の一覧を再取得してから入力を再読する。照合中のファイルの置き換えは禁止する。照合成功時は版の総数、未処理件数、削除済み件数だけを表示する。失敗時は公開と自動削除を停止したまま、入力元、権限、履歴を再確認する。照合前後の一致は書き込み停止の代わりにならない。DBの全関連行の削除確認、他の証跡の確認と公開直前の再照合も必要となる。このコマンドは受付、公開、切替、削除を行わない。

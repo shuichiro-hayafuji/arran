@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from infra.operations import audit_deletion_requests as audit
 from infra.operations import deletion_admission as admission
 
 from infra.operations import deletion_job as job
@@ -404,3 +405,180 @@ class AdmissionTest(unittest.TestCase):
             self.assertEqual(probe.call_args.args[1]['AWS_ACCESS_KEY_ID'], 'scoped')
             job.credentials()
             call.assert_called_with(['secrets/deletion-credentials'])
+
+
+class RestoreRequestAuditTest(unittest.TestCase):
+    def write(self, name, data):
+        path = self.root / name
+        path.write_text(json.dumps(data))
+        path.chmod(0o600)
+        return path
+
+    def add(self, data, suffix, probe=False, receipt=True):
+        body = json.dumps(data, separators=(',', ':')).encode()
+        digest = hashlib.sha256(body)
+        name = ('probes/' if probe else digest.hexdigest() + '-') + suffix*32 + '.json'
+        key = self.prefix + name
+        version = 'version-' + suffix
+        self.versions.append(dict(Key=key, VersionId=version, IsLatest=True, Size=len(body)))
+        checksum = base64.b64encode(digest.digest()).decode()
+        self.objects[key] = body, dict(VersionId=version, ServerSideEncryption='AES256',
+                                       ContentLength=len(body), ChecksumSHA256=checksum)
+        if receipt and not probe:
+            return self.write('receipts/' + digest.hexdigest() + '.json',
+                              dict(Bucket='test-store', Key=key, VersionId=version, ChecksumSHA256=checksum))
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        (self.root / 'receipts').mkdir(mode=0o700)
+        ledger, owner = 'a'*32, 'b'*32
+        self.prefix = f'deletion-head/{ledger}/requests/'
+        genesis = hashlib.sha256(('arran-deletions-v1:' + ledger).encode()).hexdigest()
+        digest = hashlib.sha256(f'{genesis}:1:{owner}'.encode()).hexdigest()
+        self.review = dict(Bucket='test-store', LedgerId=ledger, AccountId='123456789012',
+                           CandidateDatabase='arran_restore_test', CandidateID='d'*32, CandidateOID=1234,
+                           DeletedOwners=[owner], Position=1, Digest=digest)
+        self.write('review.json', self.review)
+        self.pending = dict(OwnerId='c'*32, RequestedAt='2026-12-13T09:11:22.123456Z')
+        snapshot = dict(LedgerId=ledger, AppliedCount=1, AppliedDigest=hashlib.sha256(owner.encode()).hexdigest(),
+                        Pending=[self.pending])
+        self.write('source.json', dict(snapshot, Database='arran', CandidateID=None, CandidateOID=None))
+        self.candidate = dict(snapshot, Database='arran_restore_test', CandidateID='d'*32, CandidateOID=1234)
+        self.write('candidate.json', self.candidate)
+        self.versions, self.objects = [], {}
+        self.add(dict(self.pending, OwnerId=owner), '1')
+        self.receipt = self.add(self.pending, '2')
+        self.add(self.pending, '3', receipt=False)
+        self.add({}, '4', probe=True)
+        self.scans = 0
+        self.fault = ''
+        mock = patch.object(audit.subprocess, 'run', side_effect=self.cli)
+        self.run_cli = mock.start()
+        self.addCleanup(mock.stop)
+
+    def cli(self, args, **kwargs):
+        self.assertEqual(args[:2], ['aws', 's3api'])
+        self.assertEqual(args[args.index('--expected-bucket-owner') + 1], self.review['AccountId'])
+        if args[2] == 'list-object-versions':
+            self.assertIn('--no-paginate', args)
+            self.assertEqual(args[args.index('--prefix') + 1], self.prefix)
+            result = dict(Name='test-store', Prefix=self.prefix, IsTruncated=False)
+            if '--key-marker' not in args:
+                self.scans += 1
+                first = self.versions[0]
+                result.update(IsTruncated=True, Versions=[first], NextKeyMarker=first['Key'],
+                              NextVersionIdMarker=first['VersionId'])
+                if self.fault == 'cursor':
+                    result.pop('NextVersionIdMarker')
+            else:
+                self.assertEqual(args[args.index('--key-marker')+1], self.versions[0]['Key'])
+                self.assertIn('--version-id-marker=' + self.versions[0]['VersionId'], args)
+                result.update(Versions=self.versions[1:])
+                if self.fault == 'marker':
+                    result.update(DeleteMarkers=[{}])
+                if self.fault == 'swap' and self.scans == 2:
+                    self.write('review.json', dict(self.review, CandidateOID=2345))
+                    self.write('candidate.json', dict(self.candidate, CandidateOID=2345))
+                if self.fault == 'replace' and self.scans == 2:
+                    self.write('new.json', self.candidate).replace(self.root / 'candidate.json')
+                if self.fault == 'changed' and self.scans == 2:
+                    result['Versions'].pop()
+        else:
+            self.assertEqual(args[2], 'get-object')
+            self.assertEqual(args[args.index('--checksum-mode')+1], 'ENABLED')
+            key = args[args.index('--key')+1]
+            body, result = self.objects[key]
+            self.assertIn('--version-id=' + result['VersionId'], args)
+            Path(args[-1]).write_bytes(body)
+            if self.fault == 'body':
+                Path(args[-1]).write_bytes(b'[]')
+            if self.fault in ('ChecksumSHA256', 'VersionId', 'ServerSideEncryption'):
+                result = {**result, self.fault: 'invalid'}
+            if self.fault == 'denied':
+                raise PermissionError(self.pending)
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(result).encode())
+
+    def test_double_scan_pagination_probe_retry_and_exact_local_receipt(self):
+        self.assertEqual(audit.audit(self.root), (4, 1, 1))
+        self.assertEqual(self.scans, 2)
+        self.assertEqual(self.run_cli.call_count, 8)
+
+    def test_failed_or_changed_read_never_passes(self):
+        for self.fault in ('cursor', 'marker', 'changed', 'body', 'ChecksumSHA256', 'VersionId', 'ServerSideEncryption'):
+            self.scans = 0
+            with self.subTest(fault=self.fault), self.assertRaises((ValueError, KeyError)):
+                audit.audit(self.root)
+        self.fault = 'denied'
+        with patch('sys.stderr', new_callable=io.StringIO) as err, patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(audit.main([str(self.root)]), 1)
+            self.assertNotIn(self.pending['OwnerId'], err.getvalue())
+            self.assertEqual(out.getvalue(), '')
+
+    def test_candidate_is_bound_to_independently_verified_database_id_and_oid(self):
+        for change in (dict(Database='arran_restore_other'), dict(CandidateID='e'*32), dict(CandidateOID=1235),
+                       dict(CandidateID=None), dict(CandidateOID=1234.0)):
+            self.write('candidate.json', dict(self.candidate, **change))
+            with self.assertRaises(ValueError):
+                audit.audit(self.root)
+        for oid in (True, 0, -1, 4294967296, '1234'):
+            self.write('candidate.json', dict(self.candidate, CandidateOID=oid))
+            self.write('review.json', dict(self.review, CandidateOID=oid))
+            with self.assertRaises(ValueError):
+                audit.audit(self.root)
+        self.run_cli.assert_not_called()
+
+    def test_snapshot_replacement_during_last_inventory_is_rejected(self):
+        for self.fault in ('swap', 'replace'):
+            self.scans = 0
+            self.write('review.json', self.review)
+            self.write('candidate.json', self.candidate)
+            with self.assertRaises(ValueError):
+                audit.audit(self.root)
+            self.assertEqual(self.scans, 2)
+
+    def test_invalid_local_evidence_fails(self):
+        for change in (dict(Database='arran'), dict(Pending=[]), dict(Pending=[self.pending]*2),
+                       dict(AppliedCount=0), dict(AppliedDigest=''), dict(LedgerId='0'*32),
+                       dict(Pending=[dict(self.pending, RequestedAt='2026-12-13T09:11:22.111111Z')])):
+            self.write('candidate.json', dict(self.candidate, **change))
+            with self.assertRaises(ValueError):
+                audit.audit(self.root)
+        self.write('candidate.json', self.candidate)
+        self.write('review.json', dict(self.review, Digest='0'*64))
+        with self.assertRaises(ValueError):
+            audit.audit(self.root)
+        self.write('review.json', self.review)
+        self.receipt.chmod(0o644)
+        with self.assertRaises(ValueError):
+            audit.audit(self.root)
+        self.receipt.unlink()
+        with self.assertRaises(ValueError):
+            audit.audit(self.root)
+
+    def test_conflicting_time_noncanonical_request_or_invalid_probe(self):
+        for change in (dict(RequestedAt='2026-12-14T09:11:22.123456Z'),
+                       dict(RequestedAt='2026-02-31T09:11:22.123456Z'), dict(Extra='x')):
+            self.add(dict(self.pending, **change), '5')
+            with self.assertRaises(ValueError):
+                audit.audit(self.root)
+            self.versions.pop()
+            for path in (self.root / 'receipts').iterdir():
+                if json.loads(path.read_text())['VersionId'] == 'version-5':
+                    path.unlink()
+        self.add([], '6', probe=True)
+        with self.assertRaises(ValueError):
+            audit.audit(self.root)
+
+    def test_missing_duplicate_and_invalid_versions(self):
+        first = self.versions[0]
+        for item in (first, dict(first, VersionId='other'), dict(first, Key=self.prefix+'unknown'),
+                     dict(first, IsLatest=False), dict(first, VersionId='null')):
+            self.versions.append(item)
+            with self.assertRaises(ValueError):
+                audit.audit(self.root)
+            self.versions.pop()
+        self.versions.pop(1)
+        with self.assertRaises(ValueError):
+            audit.audit(self.root)
