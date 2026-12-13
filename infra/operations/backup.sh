@@ -3,7 +3,7 @@ set -euo pipefail
 . "$(dirname "$0")/common.sh"
 : "${AWS_PROFILE:?Set a dedicated backup-writer profile}"
 . "$(dirname "$0")/release-state.sh"
-release_lock "${1:-}"
+release_lock "${1:-}" --wait-for-probe
 if [ -f state/pending-release ] && [ "${1:-}" != --deployment-lock-held ]; then
   echo "Unfinished release: resume deployment before scheduled backup" >&2; exit 1
 fi

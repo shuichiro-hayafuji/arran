@@ -1,0 +1,11 @@
+[Unit]
+Description=Verify account deletion readiness every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=1s
+Unit=arran-deletion-health.service
+
+[Install]
+WantedBy=timers.target

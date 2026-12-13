@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/shuichirohayafuji/spendable-today/server/internal/app"
@@ -22,8 +23,8 @@ func main() {
 		return
 	}
 
-	if len(os.Args) != 3 || (os.Args[1] != "batch" && os.Args[1] != "replay") {
-		fmt.Fprintln(os.Stderr, "usage: account-deletion init-dynamodb | batch|replay expected_database")
+	if len(os.Args) != 3 || (os.Args[1] != "batch" && os.Args[1] != "replay" && os.Args[1] != "recover") {
+		fmt.Fprintln(os.Stderr, "usage: account-deletion init-dynamodb | batch|replay|recover expected_database")
 		os.Exit(2)
 	}
 	if !run() {
@@ -41,5 +42,17 @@ func run() bool {
 	if target == "" || ledger == "" || target == ledger {
 		return false
 	}
-	return app.RunAccountDeletion(ctx, target, ledger, os.Args[2], os.Getenv("ARRAN_DELETION_LEDGER_ID"), os.Getenv("ARRAN_DELETION_EXPECTED_HEAD"), os.Getenv("ARRAN_DELETION_RESTORE_TOKEN"), os.Args[1] == "replay") == nil
+	prior, err := strconv.Atoi(os.Getenv("ARRAN_DELETION_PRIOR_COUNT"))
+	if os.Args[1] == "recover" && err != nil {
+		return false
+	}
+	position, digest, err := app.RunAccountDeletion(ctx, target, ledger, os.Args[2], os.Getenv("ARRAN_DELETION_LEDGER_ID"), os.Getenv("ARRAN_DELETION_EXPECTED_HEAD"), os.Getenv("ARRAN_DELETION_RESTORE_TOKEN"), os.Args[1], prior, os.Getenv("ARRAN_DELETION_PRIOR_DIGEST"))
+	if err != nil {
+		return false
+	}
+	if ledger == "dynamodb" {
+		// Only the root-owned wrapper consumes this non-PII checkpoint.
+		fmt.Printf("head %d %s\n", position, digest)
+	}
+	return true
 }

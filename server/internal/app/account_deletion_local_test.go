@@ -55,7 +55,14 @@ func TestDeletionReplayLocal(t *testing.T) {
 				t.Error("unlock")
 			}
 		}()
-		e = postgres.ApplyAccountDeletions(ctx, base+name+"?sslmode=disable", name, id, head, os.Getenv("ARRAN_DELETION_TEST_TOKEN"), replay, j)
+		if !replay && head != "" {
+			if !j.HasPrefix(1, j.Digest()) || j.HasPrefix(1, "unexpected") || j.HasPrefix(2, j.Digest()) {
+				t.Fatal("prior head mismatch")
+			}
+			e = postgres.RecoverAccountDeletions(ctx, base+name+"?sslmode=disable", name, id, head, j)
+		} else {
+			e = postgres.ApplyAccountDeletions(ctx, base+name+"?sslmode=disable", name, id, head, os.Getenv("ARRAN_DELETION_TEST_TOKEN"), replay, j)
+		}
 		if (e == nil) != wantOK {
 			t.Fatal("unexpected reconciliation result", name)
 		}
@@ -65,7 +72,8 @@ func TestDeletionReplayLocal(t *testing.T) {
 		return j.Digest()
 	}
 	head := apply("arran_batch", "", false, false) // deferred DB commit failure
-	if apply("arran_batch", "", false, true) != head {
+	apply("arran_batch", "wrong", false, false)
+	if apply("arran_batch", head, false, true) != head {
 		t.Fatal("record lost after commit failure")
 	}
 	if apply("arran_batch", "", false, true) != head {

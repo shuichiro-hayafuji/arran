@@ -51,9 +51,22 @@ type Journal struct {
 }
 
 func (j *Journal) Owners() []string { return slices.Clone(j.owners) }
-func (j *Journal) Digest() string   { return j.digest }
-func (j *Journal) pk() string       { return "records#" + j.id }
-func (j *Journal) lockKey() item    { return key("lock#"+j.id, "lock") }
+
+// HasPrefix verifies a previously checkpointed position before accepting
+// an independently reviewed extension after an interrupted database commit.
+func (j *Journal) HasPrefix(n int, digest string) bool {
+	if n < 0 || n > len(j.owners) {
+		return false
+	}
+	d := initial(j.id)
+	for i, o := range j.owners[:n] {
+		d = next(d, i+1, o)
+	}
+	return d == digest
+}
+func (j *Journal) Digest() string { return j.digest }
+func (j *Journal) pk() string     { return "records#" + j.id }
+func (j *Journal) lockKey() item  { return key("lock#"+j.id, "lock") }
 func (j *Journal) head(n int, d string) item {
 	i := key(j.pk(), "head")
 	i["position"], i["digest"] = num(n), str(d)

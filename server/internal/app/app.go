@@ -32,12 +32,8 @@ type App struct {
 	workerDone   chan struct{}
 }
 
-// Enabling intake is deliberately blocked until all authenticated work is
-// drained by the batch and restored account status is reconciled safely.
+// The legacy deactivation CLI must never process combined deletion requests.
 const withdrawalRuntimeReady = false
-
-// Independent of the legacy deactivation batch. No deletion executor is connected.
-const accountDeletionRuntimeReady = false
 
 // Migrate runs the release migration with only the one-off process credentials.
 func Migrate(ctx context.Context, cfg config.Config) error {
@@ -83,7 +79,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	return &App{
 		Server: &http.Server{
 			Addr:              cfg.APIAddr,
-			Handler:           auth.New(repo).Wrap(handler.NewWithServices(apiApplication, consentService{consentGate}, withdrawalRequestService{repository: repo, enabled: cfg.WithdrawalBatchEnabled && withdrawalRuntimeReady && accountDeletionRuntimeReady})),
+			Handler:           auth.New(repo).Wrap(handler.NewWithServices(apiApplication, consentService{consentGate}, withdrawalRequestService{repository: repo, enabled: cfg.AccountDeletionEnabled && !cfg.WithdrawalBatchEnabled})),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       30 * time.Second,
 			WriteTimeout:      30 * time.Second,
@@ -178,11 +174,14 @@ type withdrawalRequestService struct {
 	repository interface {
 		WithdrawalStatus(context.Context, int64) (bool, bool, error)
 		RequestAccountDeletion(context.Context, int64) error
+		AccountDeletionReady(context.Context) bool
 	}
 	enabled bool
 }
 
-func (s withdrawalRequestService) WithdrawalAcceptanceEnabled() bool { return s.enabled }
+func (s withdrawalRequestService) WithdrawalAcceptanceEnabled(ctx context.Context) bool {
+	return s.enabled && s.repository.AccountDeletionReady(ctx)
+}
 
 func (s withdrawalRequestService) WithdrawalStatus(ctx context.Context) (bool, bool, error) {
 	userID := identity.UserID(ctx)

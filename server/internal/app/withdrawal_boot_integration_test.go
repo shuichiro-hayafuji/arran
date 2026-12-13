@@ -110,6 +110,56 @@ func TestWithdrawalIntakeDisabledInAppComposition(t *testing.T) {
 	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &status) != nil || status.Requested || status.Accepting || status.Supported == nil || *status.Supported || status.Deletion == nil || *status.Deletion {
 		t.Fatalf("incorrect status response: %d %s", rec.Code, rec.Body.String())
 	}
+	// Only the independent physical deletion switch can expose the new API.
+	// A heartbeat failure after status was read must also reject the PUT.
+	activeConfig := cfg
+	activeConfig.WithdrawalBatchEnabled = false
+	activeConfig.AccountDeletionEnabled = true
+	enabled, err := New(ctx, activeConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enabled.Close()
+	call := func(method, path string) *httptest.ResponseRecorder {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		request := httptest.NewRequest(method, path, nil)
+		request.Header.Set("Authorization", "Bearer "+login.AccessToken)
+		enabled.Server.Handler.ServeHTTP(rr, request)
+		return rr
+	}
+	assertStatus := func(ready bool) {
+		t.Helper()
+		res := call(http.MethodGet, "/withdrawal-request")
+		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &status) != nil || status.Accepting != ready || status.Supported == nil || *status.Supported != ready {
+			t.Fatalf("unexpected readiness %d %s", res.Code, res.Body.String())
+		}
+	}
+	assertStatus(true)
+	if _, err := scoped.ExecContext(ctx, "UPDATE withdrawal_batch_health SET checked_at=now()-interval '2 minutes'"); err != nil {
+		t.Fatal(err)
+	}
+	assertStatus(false)
+	if res := call(http.MethodPut, "/account-deletion-request"); res.Code != 503 {
+		t.Fatalf("admitted stale request %d", res.Code)
+	}
+	if _, err := scoped.ExecContext(ctx, "UPDATE withdrawal_batch_health SET checked_at=now()"); err != nil {
+		t.Fatal(err)
+	}
+	if res := call(http.MethodPut, "/withdrawal-request"); res.Code != 503 {
+		t.Fatal("legacy path reopened")
+	}
+	if res := call(http.MethodPut, "/account-deletion-request"); res.Code != 200 {
+		t.Fatalf("new intake status %d", res.Code)
+	}
+	assertStatus(true)
+	if !status.Requested || status.Deletion == nil || !*status.Deletion {
+		t.Fatal("combined intent missing")
+	}
+	if _, err := scoped.ExecContext(ctx, "DELETE FROM withdrawal_requests WHERE user_id=$1 AND deletion_requested", userID); err != nil {
+		t.Fatal(err)
+	}
+
 	// With the identical healthy DB and owner, bypassing only the app-level
 	// switch must be able to record the request. This proves the earlier 503 is
 	// not an accidental consequence of missing heartbeat or other preconditions.

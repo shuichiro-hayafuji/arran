@@ -1,0 +1,11 @@
+[Unit]
+Description=Process explicit account deletions at midnight Japan time
+
+[Timer]
+OnCalendar=*-*-* 15:00:00 UTC
+AccuracySec=1s
+Persistent=true
+Unit=arran-deletion.service
+
+[Install]
+WantedBy=timers.target

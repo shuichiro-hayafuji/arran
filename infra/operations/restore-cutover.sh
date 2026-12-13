@@ -22,7 +22,7 @@ fi
 # Disable persistent timers first. A failed or unobservable unit is never
 # evidence of quiescence, but continue attempting the remaining shutdowns.
 stopped=true
-for unit in arran-withdrawal.timer arran-withdrawal-health.timer; do
+for unit in arran-withdrawal.timer arran-withdrawal-health.timer arran-deletion.timer arran-deletion-health.timer; do
   load=$(timeout 10s systemctl show "$unit" --property=LoadState --value) || { stopped=false; load=unknown; }
   if [ "$load" != not-found ]; then
     timeout 30s systemctl disable --now "$unit" || stopped=false
@@ -36,7 +36,7 @@ for unit in arran-withdrawal.timer arran-withdrawal-health.timer; do
   active=$(timeout 10s systemctl show "$unit" --property=ActiveState --value) || { stopped=false; continue; }
   [ "$active" = inactive ] || stopped=false
 done
-for unit in arran-withdrawal.service arran-withdrawal-health.service; do
+for unit in arran-withdrawal.service arran-withdrawal-health.service arran-deletion.service arran-deletion-health.service; do
   load=$(timeout 10s systemctl show "$unit" --property=LoadState --value) || { stopped=false; load=unknown; }
   if [ "$load" != not-found ]; then
     timeout 30s systemctl stop "$unit" || stopped=false

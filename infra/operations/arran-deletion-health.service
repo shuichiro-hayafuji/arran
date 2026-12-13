@@ -1,0 +1,13 @@
+[Unit]
+Description=Arran account deletion probe
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/arran
+ExecStart=/opt/arran/deletion-maintenance.sh probe
+TimeoutStartSec=50
+User=root
+UMask=0077

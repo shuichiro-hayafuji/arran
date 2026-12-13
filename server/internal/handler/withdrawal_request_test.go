@@ -17,7 +17,7 @@ type withdrawalFake struct {
 	requestErr error
 }
 
-func (s *withdrawalFake) WithdrawalAcceptanceEnabled() bool { return false }
+func (s *withdrawalFake) WithdrawalAcceptanceEnabled(context.Context) bool { return false }
 
 func (s *withdrawalFake) WithdrawalStatus(ctx context.Context) (bool, bool, error) {
 	if s.fail {

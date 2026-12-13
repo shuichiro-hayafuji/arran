@@ -92,6 +92,18 @@ func (r *Repository) requestWithdrawal(ctx context.Context, userID int64, deleti
 	}
 	query := `INSERT INTO withdrawal_requests(user_id) VALUES($1)`
 	if deletion {
+		// Check the same irreversible blockers used by the offline executor
+		// before accepting. A pending legacy request never reaches this branch.
+		var owner string
+		if err = tx.QueryRowContext(ctx, "SELECT evidence_owner_id FROM users WHERE id=$1", userID).Scan(&owner); err != nil {
+			return err
+		}
+		if id, _, err := prepareAccountErasure(ctx, tx, owner, true); err != nil || id != userID {
+			return identity.ErrWithdrawalBlocked
+		}
+		if !deletionHealth(ctx, tx) {
+			return errors.New("deletion maintenance unavailable")
+		}
 		query = `INSERT INTO withdrawal_requests(user_id,deletion_requested) VALUES($1,TRUE)`
 	}
 	var recordedOwner int64
@@ -109,6 +121,30 @@ func withdrawalUnresolvedWork(ctx context.Context, tx *sql.Tx, userID int64) (bo
 	var busy bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ai_consent_inflight WHERE user_id=$1) OR EXISTS(SELECT 1 FROM chat_requests WHERE user_id=$1 AND (status='processing' OR (status='failed' AND quota_reserved))) OR EXISTS(SELECT 1 FROM admin_notifications WHERE user_id=$1 AND (status = 'sending' OR withdrawal_uncertain)) OR EXISTS(SELECT 1 FROM sync_consultation_reservations WHERE user_id=$1 AND state='active') OR EXISTS(SELECT 1 FROM ai_usage_operations WHERE user_id=$1 AND usage_id IS NULL AND no_usage_reason IS NULL) OR EXISTS(SELECT 1 FROM evidence_intents started WHERE started.user_id=$1 AND started.kind='send_started' AND NOT EXISTS (SELECT 1 FROM evidence_intents finished WHERE finished.user_id=started.user_id AND finished.ledger_id=started.ledger_id AND finished.owner_id=started.owner_id AND finished.policy_version=started.policy_version AND finished.related_operation_id=started.operation_id AND finished.kind='send_completed' AND finished.state='witnessed'))`, userID).Scan(&busy)
 	return busy, err
+}
+
+func (r *Repository) AccountDeletionReady(ctx context.Context) bool {
+	tx, err := r.db.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false
+	}
+	defer tx.Rollback()
+	return withdrawalBatchReady(ctx, tx) == nil && deletionHealth(ctx, tx)
+}
+
+// A deployment or failed credential probe invalidates this operator-only
+// heartbeat. Check database time again after any owner/row lock contention.
+func deletionHealth(ctx context.Context, tx *sql.Tx) bool {
+	var ready bool
+	err := tx.QueryRowContext(ctx, `SELECT checked_at > clock_timestamp() - interval '100 seconds'
+ AND checked_at <= clock_timestamp()
+ AND NOT EXISTS (SELECT FROM ai_consent_inflight)
+ AND NOT EXISTS (SELECT FROM admin_notifications WHERE status='sending' OR withdrawal_uncertain)
+ AND NOT EXISTS (SELECT FROM ai_usage_operations WHERE usage_id IS NULL AND no_usage_reason IS NULL)
+ AND has_column_privilege(current_user,'withdrawal_requests','user_id','INSERT')
+ AND has_column_privilege(current_user,'withdrawal_requests','deletion_requested','INSERT')
+ FROM withdrawal_batch_health WHERE singleton`).Scan(&ready)
+	return err == nil && ready
 }
 
 func withdrawalBatchReady(ctx context.Context, tx *sql.Tx) error {

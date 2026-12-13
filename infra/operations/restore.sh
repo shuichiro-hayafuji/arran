@@ -8,6 +8,13 @@ set -euo pipefail
 [[ "$1" = /* && "$2" =~ ^arran_restore_[a-z0-9_]+$ && ${#2} -le 63 ]] || {
   echo "Require an absolute directory and a fresh arran_restore_* database" >&2; exit 1;
 }
+use_job=false
+if [[ -e secrets/deletion-binding.json || -L secrets/deletion-binding.json || ${ARRAN_DELETION_JOURNAL_URL:-} = dynamodb ]]; then
+  . ./release-state.sh
+  release_lock
+  [[ ! -e state/pending-release && ! -L state/pending-release ]] || exit 1
+  use_job=true
+fi
 dir=$1
 candidate=$2
 # Accept exactly the checksum of the file passed to pg_restore.
@@ -42,7 +49,14 @@ export ARRAN_DELETION_RESTORE_TOKEN
 ARRAN_DELETION_RESTORE_TOKEN=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 [[ "$ARRAN_DELETION_RESTORE_TOKEN" =~ ^[0-9a-f]{32}$ ]] || exit 1
 dc exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c "ALTER DATABASE $2 SET arran.restore_token = '$ARRAN_DELETION_RESTORE_TOKEN'"
-./account-deletion replay "$2"
+if [[ $use_job = true ]]; then
+  db_id=$(dc ps -q db)
+  [[ $db_id =~ ^[0-9a-f]{12,64}$ ]] || exit 1
+  address=$(docker inspect --format '{{(index .NetworkSettings.Networks "arran-production_backend").IPAddress}}' "$db_id")
+  python3 -I ./deletion_job.py replay "$2" "$address" >/dev/null
+else
+  ./account-deletion replay "$2"
+fi
 dc exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c "ALTER DATABASE $2 RESET arran.restore_token; ALTER DATABASE $2 SET arran.recovery_candidate_id = '$ARRAN_DELETION_RESTORE_TOKEN'"
 dc exec -T db psql -X -v ON_ERROR_STOP=1 -U arran_migrator -d "$2" < grant-runtime.sql
 dc exec -T db psql -X -v ON_ERROR_STOP=1 -U arran_migrator -d "$2" -c 'SELECT version, applied_at FROM schema_migrations ORDER BY version'

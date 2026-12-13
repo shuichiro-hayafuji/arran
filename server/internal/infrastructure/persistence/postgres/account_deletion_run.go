@@ -71,6 +71,16 @@ type DeletionJournal interface {
 }
 
 func ApplyAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expectedHead, token string, replay bool, j DeletionJournal) error {
+	return applyAccountDeletions(ctx, targetURL, name, ledgerID, expectedHead, token, replay, false, j)
+}
+
+// RecoverAccountDeletions re-applies an independently authorized journal to
+// the original isolated DB. Never select or append another day's requests.
+func RecoverAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expectedHead string, j DeletionJournal) error {
+	return applyAccountDeletions(ctx, targetURL, name, ledgerID, expectedHead, "", false, true, j)
+}
+
+func applyAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expectedHead, token string, replay, recoverOnly bool, j DeletionJournal) error {
 	if !regexp.MustCompile("^[a-z][a-z0-9_]{0,62}$").MatchString(name) || strings.HasPrefix(name, "arran_restore_") != replay || !regexp.MustCompile("^[0-9a-f]{32}$").MatchString(ledgerID) {
 		return errUnsafeErasure
 	}
@@ -82,7 +92,7 @@ func ApplyAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expec
 		return err
 	}
 	defer db.Close()
-	if replay && expectedHead != j.Digest() {
+	if (replay || recoverOnly) && (expectedHead == "" || expectedHead != j.Digest()) {
 		return errUnsafeErasure
 	}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -121,12 +131,14 @@ func ApplyAccountDeletions(ctx context.Context, targetURL, name, ledgerID, expec
 	if err = checkErasureEffects(ctx, tx); err != nil {
 		return err
 	}
-	for _, owner := range owners {
-		if err = eraseAccountRows(ctx, tx, owner, true); err != nil {
+	for index, owner := range owners {
+		// In the original DB every unapplied entry must still have the
+		// matching explicit request; only restored backups may predate it.
+		if err = eraseAccountRows(ctx, tx, owner, !recoverOnly || index < prefix); err != nil {
 			return err
 		}
 	}
-	if !replay {
+	if !replay && !recoverOnly {
 		rows, e := tx.QueryContext(ctx, `SELECT u.evidence_owner_id FROM withdrawal_requests w JOIN users u ON u.id=w.user_id
     WHERE w.deletion_requested AND w.completed_at IS NULL
     AND w.requested_at < date_trunc('day',CURRENT_TIMESTAMP,'Asia/Tokyo')
