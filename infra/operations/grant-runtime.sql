@@ -28,6 +28,9 @@ REVOKE INSERT, UPDATE, DELETE ON public.ai_consent_policy, public.ai_consent_pol
 REVOKE INSERT, DELETE ON public.ai_consent_policy_lock FROM arran_runtime;
 
 DO $$ BEGIN
+  IF to_regclass('public.account_deletion_receipts') IS NOT NULL THEN
+    REVOKE INSERT, UPDATE, DELETE ON public.account_deletion_receipts FROM arran_runtime;
+  END IF;
   IF to_regclass('public.account_deletion_binding') IS NOT NULL THEN
     REVOKE ALL ON public.account_deletion_binding FROM arran_runtime;
   END IF;

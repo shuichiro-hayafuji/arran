@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../app/constants/space_theme.dart';
 import '../../../../shared/widgets/app_information.dart';
 import '../../../session/provider/session_provider.dart';
+import 'deletion_status_dialog.dart';
 import 'login_intent.dart';
 import 'login_view_model.dart';
 
@@ -52,7 +53,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Text('ログインには、管理者が発行したユーザー名とパスワードが必要です。'),
+                      const Text(
+                        '支出管理AIは招待制です。管理者が発行したユーザー名とパスワードでログインしてください。',
+                      ),
                       AppSpace.syXxl,
                       TextField(
                         controller: _username,
@@ -88,6 +91,17 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                         child: Text(state.busy ? 'ログイン中…' : 'ログイン'),
                       ),
                       AppSpace.syXl,
+                      TextButton(
+                        onPressed: state.busy
+                            ? null
+                            : () async {
+                                await showDialog<void>(
+                                  context: context,
+                                  builder: (_) => const DeletionStatusDialog(),
+                                );
+                              },
+                        child: const Text('削除完了の確認'),
+                      ),
                       const AppInformationLinks(),
                     ],
                   ),

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../shared/widgets/app_information.dart' show deletionSchedule;
@@ -18,6 +19,7 @@ class _WithdrawalRequestCardState extends ConsumerState<WithdrawalRequestCard> {
   bool busy = false;
   bool accepted = false;
   String? error;
+  String? issued;
 
   Future<void> submit() async {
     if (busy ||
@@ -55,9 +57,14 @@ class _WithdrawalRequestCardState extends ConsumerState<WithdrawalRequestCard> {
     }
     setState(() => error = null);
     try {
-      await ref.read(withdrawalRequestRepositoryProvider).submit(generation);
+      final receipt = await ref
+          .read(withdrawalRequestRepositoryProvider)
+          .submit(generation);
       if (mounted && generation == authSession.generation) {
-        setState(() => accepted = true);
+        setState(() {
+          accepted = true;
+          issued = receipt;
+        });
       }
     } on ApiException catch (e) {
       if (mounted && generation == authSession.generation) {
@@ -81,6 +88,7 @@ class _WithdrawalRequestCardState extends ConsumerState<WithdrawalRequestCard> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(withdrawalRequestProvider);
+    final receipt = state.asData?.value.receipt ?? issued;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -93,9 +101,38 @@ class _WithdrawalRequestCardState extends ConsumerState<WithdrawalRequestCard> {
               '退会と同時に、アカウントと相談履歴、取引データなどの削除を申し込みます。受付後は新しい相談と外部AIへの送信を停止します。削除したデータは元に戻せません。',
             ),
             const Text(deletionSchedule),
+            const Text(
+              '受付後に表示される受付番号を控えてください。ログイン画面の「削除完了の確認」で使います。番号を紛失した場合はサポートにお問い合わせください。',
+            ),
             const Text('お問い合わせ'),
             const SelectableText('spendablepartner@gmail.com'),
             if (error != null && state.value?.requested != true) Text(error!),
+            if (receipt == null &&
+                state.asData?.value.deletionRequested == true)
+              const Text('受付番号が表示されない場合は、サポートにお問い合わせください。'),
+            if (receipt != null) ...[
+              const Text('受付番号は他の人に伝えないでください。'),
+              SelectableText(receipt),
+              TextButton.icon(
+                icon: const Icon(Icons.copy),
+                label: const Text('受付番号をコピー'),
+                onPressed: () async {
+                  final generation = authSession.generation;
+                  String message;
+                  try {
+                    await Clipboard.setData(ClipboardData(text: receipt));
+                    message = '受付番号をコピーしました。安全な場所に控えてください。';
+                  } catch (_) {
+                    message = 'コピーできませんでした。番号を選択して控えてください。';
+                  }
+                  if (context.mounted && generation == authSession.generation) {
+                    ScaffoldMessenger.of(
+                      context,
+                    ).showSnackBar(SnackBar(content: Text(message)));
+                  }
+                },
+              ),
+            ],
             state.when(
               loading: () => const CircularProgressIndicator(),
               error: (_, __) => Column(

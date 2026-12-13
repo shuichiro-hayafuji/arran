@@ -41,6 +41,13 @@ def check(ok, message):
         raise RuntimeError(message)
 
 
+# Disposable DB only. The pending user's ID is 1 and the binding starts at
+# zero. The transaction deletes user 1 and then changes applied_count to 1.
+# The deferred FK fails at commit without installing an application trigger.
+COMMIT_FAULT = """ALTER TABLE account_deletion_binding ADD CONSTRAINT interrupt_commit
+    FOREIGN KEY (applied_count) REFERENCES users(id) DEFERRABLE INITIALLY DEFERRED NOT VALID"""
+
+
 def main():
     with ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -85,6 +92,9 @@ def main():
             INSERT INTO consultation_messages(consultation_id,user_id,role,content,created_at)
               SELECT id,id,'user','message','now' FROM users;
         """)
+        owner = sql(db, source, "SELECT evidence_owner_id FROM users WHERE id=1")
+        receipt = hashlib.sha256(("arran-deletion-receipt-v1:" + owner).encode()).hexdigest()
+        lookup = hashlib.sha256(("arran-deletion-lookup-v1:" + receipt).encode()).hexdigest()
         dump = run("docker", "exec", db, "pg_dump", "-Fc", "-U", "postgres", source)
         sql(db, source, """
             INSERT INTO withdrawal_requests(user_id,requested_at,deletion_requested) VALUES
@@ -97,15 +107,39 @@ def main():
         job(source, False)
         sql(db, source, "DROP TABLE unreviewed")
         check(sql(journal, "postgres", "SELECT position FROM deletion_journal_head") == "0", "unexpected entry")
-        # Simulate a failure after the journal commits, before the target commits.
-        sql(db, source, """CREATE FUNCTION interrupt_commit() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN RAISE EXCEPTION 'simulated commit failure'; END $$;
-            CREATE CONSTRAINT TRIGGER interrupt_commit AFTER UPDATE ON account_deletion_binding
-            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION interrupt_commit();""")
+        # A deferred insert could otherwise forge a completion after the
+        # final count check. Detect it under lock before journal append.
+        sql(db, source, """CREATE FUNCTION extra_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN INSERT INTO account_deletion_receipts VALUES(repeat('0',64)) ON CONFLICT DO NOTHING;
+            RETURN NEW; END $$;
+            CREATE CONSTRAINT TRIGGER extra_receipt AFTER INSERT ON account_deletion_receipts
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION extra_receipt();""")
+        job(source, False)
+        sql(db, source, """DROP TRIGGER extra_receipt ON account_deletion_receipts;
+            CREATE CONSTRAINT TRIGGER extra_receipt AFTER UPDATE ON account_deletion_binding
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION extra_receipt();""")
+        job(source, False)
+        sql(db, source, """DROP TRIGGER extra_receipt ON account_deletion_binding;
+            DROP FUNCTION extra_receipt();""")
+        for table, operation in (("account_deletion_receipts", "INSERT"), ("account_deletion_binding", "UPDATE")):
+            sql(db, source, f"CREATE RULE skip_write AS ON {operation} TO {table} DO INSTEAD NOTHING")
+            job(source, False)
+            sql(db, source, f"DROP RULE skip_write ON {table}")
+        # A cascading update would use internal triggers, not user triggers.
+        sql(db, source, """ALTER TABLE account_deletion_binding ADD UNIQUE(applied_count);
+            ALTER TABLE users ADD CONSTRAINT unexpected_cascade FOREIGN KEY(id)
+            REFERENCES account_deletion_binding(applied_count) ON UPDATE CASCADE NOT VALID""")
+        job(source, False)
+        sql(db, source, """ALTER TABLE users DROP CONSTRAINT unexpected_cascade;
+            ALTER TABLE account_deletion_binding DROP CONSTRAINT account_deletion_binding_applied_count_key""")
+        check(sql(journal, "postgres", "SELECT position FROM deletion_journal_head") == "0", "unsafe append")
+        check(sql(db, source, "SELECT count(*) FROM account_deletion_receipts") == "0", "unexpected receipt")
+        sql(db, source, COMMIT_FAULT)
         job(source, False)
         check(sql(db, source, "SELECT count(*) FROM users") == "3", "partial primary commit")
+        check(sql(db, source, "SELECT count(*) FROM account_deletion_receipts") == "0", "false completion")
         check(sql(journal, "postgres", "SELECT position FROM deletion_journal_head") == "1", "missing intent")
-        sql(db, source, "DROP TRIGGER interrupt_commit ON account_deletion_binding; DROP FUNCTION interrupt_commit()")
+        sql(db, source, "ALTER TABLE account_deletion_binding DROP CONSTRAINT interrupt_commit")
         job(source)
         job(source)
 
@@ -114,6 +148,7 @@ def main():
                                ("consultations","user_id"), ("consultation_messages","user_id")):
                 check(sql(db, name, f"SELECT array_agg({key} ORDER BY {key}) FROM {table}") == "{2,3}", table)
             check(sql(db, name, "SELECT applied_count FROM account_deletion_binding") == "1", "watermark")
+            check(sql(db, name, "SELECT lookup_hash FROM account_deletion_receipts") == lookup, "receipt mismatch")
 
         verify(source)
         sql(db, "postgres", "CREATE DATABASE arran_restore_test; REVOKE CONNECT ON DATABASE arran_restore_test FROM PUBLIC; GRANT CONNECT ON DATABASE arran_restore_test TO arran_migrator;")
@@ -121,6 +156,8 @@ def main():
         run("docker", "exec", "-i", db, "pg_restore", "--no-owner", "--no-acl", "--exit-on-error",
             "--single-transaction", "-U", "arran_migrator", "-d", target, input=dump)
         check(sql(db, target, "SELECT count(*) FROM users") == "3", "pre-request backup not restored")
+        # A version-40 backup must gain the same receipt during isolated replay.
+        sql(db, target, "DROP TABLE account_deletion_receipts; DELETE FROM schema_migrations WHERE version=41")
         token = secrets.token_hex(16)
         sql(db, "postgres", f"ALTER DATABASE arran_restore_test SET arran.restore_token='{token}'")
         env["ARRAN_DELETION_RESTORE_TOKEN"] = token
@@ -131,6 +168,19 @@ def main():
         job(target)
         job(target)
         verify(target)
+        # A version-39 backup can already lack a journaled user. Recover the
+        # receipt even then, but never accept an unexplained completion.
+        sql(db, target, """SET ROLE arran_migrator;
+            DROP TABLE account_deletion_receipts;
+            DROP INDEX restore_candidate_runs_singleton;
+            ALTER TABLE restore_candidate_runs DROP COLUMN offline_recovery;
+            CREATE UNIQUE INDEX restore_candidate_runs_singleton ON restore_candidate_runs ((TRUE));
+            DELETE FROM schema_migrations WHERE version IN (40,41)""")
+        job(target)
+        verify(target)
+        sql(db, target, "INSERT INTO account_deletion_receipts VALUES (repeat('0',64))")
+        job(target, False)
+        sql(db, target, "DELETE FROM account_deletion_receipts WHERE lookup_hash=repeat('0',64)")
         sql(db, target, "INSERT INTO users(id,username,password_hash) VALUES (1,'first','new')")
         job(target)
         check(sql(db, target, "SELECT password_hash FROM users WHERE id=1") == "new", "reused name erased")

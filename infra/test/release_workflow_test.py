@@ -145,7 +145,9 @@ class PublicInformationTest(unittest.TestCase):
             for term in ('公開前', 'class="draft"', '<script', '<form'):
                 self.assertNotIn(term, html)
         self.assertIn('ランダムな識別子、申込時刻', (public / 'privacy/index.html').read_text())
-        self.assertIn('管理者が発行したユーザー名', (public / 'support/index.html').read_text())
+        self.assertIn('受付番号から計算したハッシュ値', (public / 'privacy/index.html').read_text())
+        for term in ('管理者が発行したユーザー名', '招待制', '削除完了の確認', '受付番号はメールで送らない'):
+            self.assertIn(term, (public / 'support/index.html').read_text())
 
 
 class ReleaseWorkflowTest(unittest.TestCase):

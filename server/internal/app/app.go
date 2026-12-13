@@ -180,6 +180,7 @@ type withdrawalRequestService struct {
 		RequestAccountDeletion(context.Context, int64) error
 		AccountDeletionReady(context.Context) bool
 		AccountDeletionReceipt(context.Context, int64) (string, string, error)
+		DeletionCompleted(context.Context, string) (bool, error)
 	}
 	enabled      bool
 	preservation admissionSocket
@@ -189,55 +190,63 @@ func (s withdrawalRequestService) WithdrawalAcceptanceEnabled(ctx context.Contex
 	return s.enabled && s.repository.AccountDeletionReady(ctx) && s.preservation.confirm(ctx, "READY") == nil
 }
 
-func (s withdrawalRequestService) WithdrawalStatus(ctx context.Context) (bool, bool, error) {
+func (s withdrawalRequestService) WithdrawalStatus(ctx context.Context) (bool, string, error) {
 	userID := identity.UserID(ctx)
 	if userID <= 0 {
-		return false, false, errors.New("authenticated user required")
+		return false, "", errors.New("authenticated user required")
 	}
 	requested, deletion, err := s.repository.WithdrawalStatus(ctx, userID)
-	if err == nil && requested && deletion {
-		if err = s.preserve(ctx, userID); err != nil {
-			return false, false, err
-		}
+	if err != nil || !requested || !deletion {
+		return requested, "", err
 	}
-	return requested, deletion, err
+	receipt, err := s.preserve(ctx, userID)
+	return requested, receipt, err
 }
-func (s withdrawalRequestService) preserve(ctx context.Context, id int64) error {
+
+func (s withdrawalRequestService) preserve(ctx context.Context, id int64) (string, error) {
 	owner, at, err := s.repository.AccountDeletionReceipt(ctx, id)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return s.preservation.confirm(ctx, fmt.Sprintf("SEAL %d %s %s", id, owner, at))
+	if err = s.preservation.confirm(ctx, fmt.Sprintf("SEAL %d %s %s", id, owner, at)); err != nil {
+		return "", err
+	}
+	return identity.DeletionReceipt(owner), nil
 }
-func (s withdrawalRequestService) RequestAccountDeletion(ctx context.Context) error {
+
+func (s withdrawalRequestService) DeletionCompleted(ctx context.Context, receipt string) (bool, error) {
+	return s.repository.DeletionCompleted(ctx, identity.DeletionLookup(receipt))
+}
+
+func (s withdrawalRequestService) RequestAccountDeletion(ctx context.Context) (string, error) {
 	userID := identity.UserID(ctx)
 	if userID <= 0 {
-		return errors.New("authenticated user required")
+		return "", errors.New("authenticated user required")
 	}
 	if !s.enabled {
-		return errors.New("withdrawal batch unavailable")
+		return "", errors.New("withdrawal batch unavailable")
 	}
 	requested, deletion, err := s.repository.WithdrawalStatus(ctx, userID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if requested {
 		if !deletion {
-			return consultation.ErrRequestBusy
+			return "", consultation.ErrRequestBusy
 		}
 		// The same authenticated request only needs receipt confirmation.
 		// Never create a second request if the observed one disappears.
 		return s.preserve(ctx, userID)
 	}
 	if !s.repository.AccountDeletionReady(ctx) || s.preservation.confirm(ctx, "PREPARE") != nil {
-		return errors.New("withdrawal batch unavailable")
+		return "", errors.New("withdrawal batch unavailable")
 	}
 	err = s.repository.RequestAccountDeletion(ctx, userID)
 	if errors.Is(err, identity.ErrWithdrawalBlocked) {
-		return consultation.ErrRequestBusy
+		return "", consultation.ErrRequestBusy
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	return s.preserve(ctx, userID)
 }

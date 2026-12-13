@@ -43,6 +43,19 @@ class CapturingClient implements ApiClient {
 }
 
 void main() {
+  test('receipt belongs only to an accepted deletion', () async {
+    final client = CapturingClient();
+    final repo = WithdrawalRequestRepository(client);
+    client.payload.addAll({'receipt': 'e' * 64, 'accepting': false});
+    expect((await repo.get()).receipt, 'e' * 64);
+    expect(await repo.submit(42), 'e' * 64);
+    client.payload['deletion_requested'] = false;
+    await expectLater(repo.get(), throwsFormatException);
+    client.payload['deletion_requested'] = true;
+    client.payload['receipt'] = 'e' * 65;
+    await expectLater(repo.get(), throwsFormatException);
+    await expectLater(repo.submit(42), throwsFormatException);
+  });
   test('legacy status cannot enable deletion or confirm acceptance', () async {
     final client = CapturingClient()
       ..payload = {'requested': false, 'accepting': true};

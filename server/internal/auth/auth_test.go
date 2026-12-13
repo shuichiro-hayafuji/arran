@@ -137,3 +137,37 @@ func TestSessionLifecycleAndBoundary(t *testing.T) {
 		t.Fatal("rate limit bypassed")
 	}
 }
+
+func TestPublicDeletionStatusIsBoundedAndDoesNotOpenOtherRoutes(t *testing.T) {
+	s := New(&fakeStore{})
+	calls := 0
+	h := s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; w.WriteHeader(200) }))
+	code := func(method, path string) int {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+		if w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("cacheable")
+		}
+		return w.Code
+	}
+	for _, path := range []string{"/account-deletion-request", "/account-deletion-status/", "/account-deletion-%73tatus"} {
+		if code("POST", path) != 401 {
+			t.Fatal("unexpected public route")
+		}
+	}
+	if code("GET", "/account-deletion-status") != 401 {
+		t.Fatal("public GET")
+	}
+	for i := 0; i < 30; i++ {
+		if code("POST", "/account-deletion-status") != 200 {
+			t.Fatal("premature limit")
+		}
+	}
+	if code("POST", "/account-deletion-status") != 429 || calls != 30 {
+		t.Fatal("missing limiter")
+	}
+	s.statusReset = time.Now().Add(-time.Minute)
+	if code("POST", "/account-deletion-status") != 200 {
+		t.Fatal("limiter not reset")
+	}
+}

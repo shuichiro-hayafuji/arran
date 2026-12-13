@@ -49,14 +49,16 @@ func checkErasureEffects(ctx context.Context, tx *sql.Tx) error {
  OR EXISTS(SELECT 1 FROM pg_rewrite WHERE ev_class IN (SELECT oid FROM local_tables))
  OR EXISTS(
  SELECT 1 FROM pg_trigger t JOIN local_tables r ON r.oid=t.tgrelid JOIN pg_proc p ON p.oid=t.tgfoid
- WHERE NOT t.tgisinternal AND (t.tgtype & 8)<>0 AND r.relname=ANY($1::text[])
+ WHERE NOT t.tgisinternal AND (r.relname IN ('account_deletion_receipts','account_deletion_binding','schema_migrations')
+ OR ((t.tgtype & 8)<>0 AND r.relname=ANY($1::text[])))
  AND NOT (r.relname='ai_user_consents' AND t.tgname='protect_unwitnessed_consent_withdrawal'
  AND t.tgtype=31 AND p.proname=t.tgname AND p.pronamespace=current_schema()::regnamespace
  AND p.prosrc=$2 AND NOT p.prosecdef AND p.proconfig IS NULL))
  OR EXISTS(
  SELECT 1 FROM pg_constraint k JOIN local_tables parent ON parent.oid=k.confrelid
  LEFT JOIN local_tables child ON child.oid=k.conrelid
- WHERE k.contype='f' AND k.confdeltype NOT IN ('a','r') AND (
+ WHERE k.contype='f' AND ((parent.relname='account_deletion_binding' AND k.confupdtype NOT IN ('a','r'))
+ OR (k.confdeltype NOT IN ('a','r') AND (
  child.oid IS NULL OR NOT k.convalidated OR k.confdeltype<>'c' OR NOT (
  EXISTS(SELECT 1 FROM unnest(k.conkey,k.confkey) AS pair(src,dst)
  JOIN pg_attribute s ON s.attrelid=k.conrelid AND s.attnum=pair.src
@@ -65,7 +67,7 @@ func checkErasureEffects(ctx context.Context, tx *sql.Tx) error {
  OR (parent.relname='consultations' AND child.relname IN ('consultation_messages','chat_threads')
  AND k.conkey=ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=k.conrelid AND attname='consultation_id')]
  AND k.confkey=ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=k.confrelid AND attname='id')])
- )))`, append([]string{"users", "auth_attempts"}, erasureChildren...), body).Scan(&unsafe)
+ )))))`, append([]string{"users", "auth_attempts"}, erasureChildren...), body).Scan(&unsafe)
 	if err != nil {
 		return err
 	}

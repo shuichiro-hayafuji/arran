@@ -53,6 +53,14 @@ void main() {
         await tester.pumpAndSettle();
         if (login) {
           expect(find.textContaining('管理者が発行したユーザー名'), findsOneWidget);
+          expect(find.textContaining('招待制'), findsOneWidget);
+          final check = find.text('削除完了の確認');
+          await tester.ensureVisible(check);
+          await tester.tap(check);
+          await tester.pumpAndSettle();
+          expect(find.textContaining('ログインは不要です'), findsOneWidget);
+          await tester.tap(find.text('閉じる'));
+          await tester.pumpAndSettle();
           await tester.enterText(find.byType(TextField).first, 'alice');
         }
         for (final title in ['プライバシーポリシー', 'サポート']) {

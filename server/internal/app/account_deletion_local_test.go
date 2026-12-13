@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"os"
 	"regexp"
@@ -63,6 +65,10 @@ func TestDeletionReplayLocal(t *testing.T) {
 				}
 			}
 			e = postgres.ApplyPreservedAccountDeletions(ctx, base+name+"?sslmode=disable", name, id, head, sealed, false, j)
+			var failure interface{ SQLState() string }
+			if !errors.As(e, &failure) || failure.SQLState() != "23503" {
+				t.Fatal("expected deferred foreign key failure")
+			}
 		} else if !replay && head != "" {
 			if !j.HasPrefix(1, j.Digest()) || j.HasPrefix(1, "unexpected") || j.HasPrefix(2, j.Digest()) {
 				t.Fatal("prior head mismatch")
@@ -80,6 +86,23 @@ func TestDeletionReplayLocal(t *testing.T) {
 		return j.Digest()
 	}
 	head := apply("arran_batch", "", false, false) // deferred DB commit failure
+	db, err := sql.Open("pgx", base+"arran_batch?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var intact bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM users WHERE id=1)
+ AND NOT EXISTS(SELECT FROM account_deletion_receipts)
+ AND EXISTS(SELECT FROM account_deletion_binding WHERE applied_count=0)`).Scan(&intact); err != nil || !intact {
+		t.Fatal("partial deletion after commit failure")
+	}
+	if _, err := db.ExecContext(ctx, "ALTER TABLE account_deletion_binding DROP CONSTRAINT interrupt_commit"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
 	apply("arran_batch", "wrong", false, false)
 	if apply("arran_batch", head, false, true) != head {
 		t.Fatal("record lost after commit failure")

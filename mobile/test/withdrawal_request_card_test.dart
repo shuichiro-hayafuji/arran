@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -22,16 +23,18 @@ class FakeWithdrawalRepository implements WithdrawalRequestRepository {
       accepting: accepting,
       deletionRequested: deletionRequested,
       deletionSupported: deletionSupported,
+      receipt: deletionRequested ? "a" * 64 : null,
     );
   }
 
   @override
-  Future<void> submit(int generation) async {
+  Future<String?> submit(int generation) async {
     submissions++;
     deletionRequested = true;
     sentGeneration = generation;
     requested = true;
     if (lostResponse) throw StateError('response lost');
+    return 'a' * 64;
   }
 }
 
@@ -147,6 +150,21 @@ void main() {
     expect(find.text('退会とデータ削除を申し込む'), findsNothing);
     expect(find.text('退会とデータ削除の申し込みを受け付けました。削除の完了はまだ確認できません。'), findsOneWidget);
     expect(find.text('申し込み結果を確認できません。状態を再確認してください。'), findsNothing);
+    expect(find.text('a' * 64), findsOneWidget);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    Object? copy;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copy = call.arguments;
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    final button = find.text('受付番号をコピー');
+    await tester.ensureVisible(button);
+    await tester.tap(button);
+    await tester.pump();
+    expect(copy, {'text': 'a' * 64});
   });
   testWidgets('confirmed response and failed status do not contradict', (
     tester,
@@ -173,6 +191,7 @@ void main() {
       find.text('申し込みの応答を受信しましたが、現在の状態を確認できません。再読み込みしてください。'),
       findsOneWidget,
     );
+    expect(find.text('a' * 64), findsOneWidget);
     expect(find.text('退会とデータ削除の申し込みを受け付けました。削除の完了はまだ確認できません。'), findsNothing);
   });
 }

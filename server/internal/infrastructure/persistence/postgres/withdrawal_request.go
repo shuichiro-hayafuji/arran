@@ -364,3 +364,9 @@ func (r *Repository) completeWithdrawal(ctx context.Context, userID int64, cutof
 	}
 	return tx.Commit()
 }
+
+func (r *Repository) DeletionCompleted(ctx context.Context, lookup string) (bool, error) {
+	var completed bool
+	err := r.db.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT FROM account_deletion_receipts WHERE lookup_hash=$1)", lookup).Scan(&completed)
+	return completed, err
+}

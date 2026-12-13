@@ -33,6 +33,7 @@ paths:
                   requested: { type: boolean, description: 旧方式を含む退会申込の有無 }
                   accepting: { type: boolean, description: 受付が有効か }
                   deletion_requested: { type: boolean, description: アカウントと関連データの削除も申し込んだか。削除完了を示す値ではない }
+                  receipt: { type: string, pattern: '^[0-9a-f]{64}$', description: 本人の削除申し込みの保全を確認した場合のみ返す受付番号 }
                   deletion_supported: { type: boolean, description: 削除を伴う申込に対応しているか。未設定の旧版では申し込まない }
         '401': { description: 認証が必要 }
         '503': { description: 状態を確認できない }
@@ -44,16 +45,51 @@ paths:
         '503': { description: 旧方式では申込不可 }
   /account-deletion-request:
     put:
-      summary: 認証済み本人の退会とアカウント・関連データの削除を同時に申し込む。現在は受付停止中
+      summary: 認証済み本人の退会とアカウント・関連データの削除を同時に申し込む。受付停止中は申し込めない
       responses:
         '200':
           description: 申し込みを記録済み。退会完了ではない
           content:
             application/json:
-              schema: { type: object, required: [requested, deletion_requested], properties: { requested: { type: boolean, enum: [true] }, deletion_requested: { type: boolean, enum: [true] } } }
+              schema:
+                type: object
+                required: [requested, deletion_requested, receipt]
+                properties:
+                  requested: { type: boolean, enum: [true] }
+                  deletion_requested: { type: boolean, enum: [true] }
+                  receipt: { type: string, pattern: '^[0-9a-f]{64}$', description: 保全済みの削除申し込みごとに同じ受付番号を返す }
         '401': { description: 認証が必要 }
         '409': { description: 旧方式での申込済み、または処理中・結果不明の相談やAI送信のため申込不可 }
         '503': { description: '結果を確認できない。withdrawal_preparation_unconfirmed は退会準備が未確定であり、受付済みを意味しない' }
+  /account-deletion-status:
+    post:
+      security: []
+      summary: 受付番号でアカウントと関連データの削除完了を確認する
+      description: 受付番号は本文だけに含める。クエリは禁止。本文は256バイト以内で、キーの重複やエスケープ表現を認めない。受付番号を扱う3経路とも応答は保存禁止（Cache-Control no-store）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [receipt]
+              additionalProperties: false
+              properties:
+                receipt: { type: string, pattern: '^[0-9a-f]{64}$' }
+      responses:
+        '200':
+          description: 削除の確定記録と一致した場合だけ true。未完了と該当なしは区別しない
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [completed]
+                additionalProperties: false
+                properties:
+                  completed: { type: boolean }
+        '400': { description: 受付番号またはリクエスト形式が不正 }
+        '429': { description: APIプロセスごとの上限（1分間に30回）に到達 }
+        '503': { description: 照会できない }
   /ai-consent:
     get:
       summary: 認証済み利用者に現在の説明と同意状態を返す
