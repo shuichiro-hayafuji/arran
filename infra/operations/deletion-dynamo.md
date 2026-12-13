@@ -95,7 +95,7 @@ systemctl list-timers arran-deletion.timer arran-deletion-health.timer
 
 ## 受付から深夜の処理までの保全
 
-APIだけに `run/deletion` を読み取り専用でマウントする。既存コンテナを更新し、`/run/arran-admission/admission.sock` に UID 10001 から接続できること、ほかのサービスにはマウントされないことを確認する。ホストでは root 所有のディレクトリを用意し、systemd がソケットを UID 10001、0600 で作成する。ホストとコンテナでUIDが一致する構成に限る。接続ごとに起動するサービスは相手のUIDと入力形式を検査する。APIにはAWS認証情報を渡さない。ソケットでは削除、DBの更新、任意のファイル操作はできない。
+APIだけに `run/deletion` を読み取り専用でマウントする。既存コンテナを更新し、`/run/arran-admission/admission.sock` に UID 10001 から接続できること、ほかのサービスにはマウントされないことを確認する。ホストでは root 所有のディレクトリを用意する。systemd はソケットを root 所有、0600 で作成し、起動直後に `/usr/bin/chown 10001 /opt/arran/run/deletion/admission.sock` で所有者を変更する。ホストに同じUIDの利用者を登録する必要はない。ホストから見たAPIプロセスのUIDが10001で、このUIDを別の利用者が使っていない構成に限る。更新時は受付を閉じたまま `systemctl daemon-reload` と `systemctl restart arran-admission.socket` を実行する。`systemctl is-active arran-admission.socket` が `active`、`stat -c "%u %a" /opt/arran/run/deletion/admission.sock` が `10001 600` であることを確認する。失敗時は権限を広げず、受付を停止したまま原因を調べる。接続ごとに起動するサービスは相手のUIDと入力形式を検査する。APIにはAWS認証情報を渡さない。ソケットでは削除、DBの更新、任意のファイル操作はできない。
 
 - 受付状況の確認時は `READY` で短期認証を確認する。新規のPUTでは、DBの受付条件を再確認してから登録前に `PREPARE` で `deletion-head/<LedgerId>/requests/probes/<乱数32桁>.json` へ空のJSONオブジェクトを書き込み、S3の暗号化、チェックサム、バージョンIDを確認する。拒否・応答不明時は新規に登録しない。書き込み確認にはPUT料金と保存料がかかる。
 - 既存の明示申込の再送時は新しい確認用オブジェクトを作らず、保全結果だけを再確認する。再送時、DB確定直後、受付済みの照会時に `SEAL` を呼ぶ。ホストが本番DBの台帳ID、会員ID、ランダムな本人識別子、申込時刻、利用中で未処理の明示的な削除申込であることを読み取り専用で検査する。旧申込は対象外。保存する本文は空白・改行なしの `{"OwnerId":"<小文字16進32桁>","RequestedAt":"YYYY-MM-DDTHH:MM:SS.ffffffZ"}` だけ。会員ID、相談、取引の情報を含めない。
