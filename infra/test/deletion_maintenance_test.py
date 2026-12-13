@@ -306,7 +306,7 @@ class AdmissionTest(unittest.TestCase):
             self.assertEqual(len({k[:-37] for k in keys}), 1)
 
     def test_uid_frame_and_command_validation(self):
-        with patch.object(admission.socket, 'SO_PEERCRED', 17, create=True), patch.object(job, 'credentials') as creds:
+        with patch.object(admission.socket, 'SO_PEERCRED', 17, create=True), patch.object(job, 'provider_credentials') as creds:
             conn = Mock()
             conn.getsockopt.return_value = struct.pack('3i', 20, 10000, 10001)
             with self.assertRaises(ValueError):
@@ -332,7 +332,7 @@ class AdmissionTest(unittest.TestCase):
             run.return_value.stdout = 'c'*32 + '\n'
             with self.assertRaises(ValueError):
                 admission.pending(self.ledger)
-            run.return_value.stdout = self.ledger + '\n' + ' '.join(self.request) + '\n'
+            run.return_value.stdout = self.ledger + '\nt ' + ' '.join(self.request) + '\n'
             self.assertEqual(admission.pending(self.ledger, '1'), [self.request])
             sql = run.call_args.kwargs['input']
             for term in ('READ ONLY', 'w.deletion_requested', 'w.completed_at IS NULL', 'u.is_active', 'w.user_id=1'):
@@ -348,3 +348,37 @@ class AdmissionTest(unittest.TestCase):
         with patch.object(job, 'call', side_effect=deny), self.assertRaises(PermissionError):
             admission.probe_write(self.ledger, {})
         self.assertFalse(list(self.directory.iterdir()))
+
+    def test_inactive_owner_defers_repair_before_any_upload(self):
+        with patch.object(admission.subprocess, 'run') as run, patch.object(job, 'call') as upload:
+            run.return_value.stdout = self.ledger + '\nt ' + ' '.join(self.request) + '\nf ' + ' '.join(self.request) + '\n'
+            with self.assertRaises(ValueError):
+                admission.preserve(self.ledger, {}, 'repair')
+            upload.assert_not_called()
+            self.assertNotIn('AND u.is_active', run.call_args.kwargs['input'])
+
+    def test_admission_provider_is_required_without_job_fallback(self):
+        binding = self.directory / 'binding.json'
+        binding.write_text(json.dumps(dict(LedgerId=self.ledger)))
+        provider = 'secrets/admission-credentials'
+        self.assertIn('InaccessiblePaths=-/opt/arran/secrets/deletion-credentials',
+                      (OPS / 'arran-admission@.service').read_text())
+        with patch.object(job, 'BINDING', binding), patch.object(job, 'call') as call, \
+                patch.object(admission, 'probe_write') as probe, patch.object(admission, 'preserve') as preserve:
+            for command in ('READY', 'PREPARE', 'SEAL ' + ' '.join(self.request)):
+                call.reset_mock()
+                call.side_effect = FileNotFoundError
+                with self.assertRaises(FileNotFoundError):
+                    admission.confirm(command, admission.REQUEST.fullmatch(command.removeprefix('SEAL ')))
+                call.assert_called_once_with([provider])
+            probe.assert_not_called()
+            preserve.assert_not_called()
+            call.side_effect = None
+            expires = job.dt.datetime.now(job.UTC) + job.dt.timedelta(minutes=14)
+            call.return_value = json.dumps(dict(Version=1, Expiration=expires.isoformat(), AccessKeyId='scoped',
+                                                SecretAccessKey='test', SessionToken='test'))
+            admission.confirm('PREPARE', None)
+            call.assert_called_with([provider])
+            self.assertEqual(probe.call_args.args[1]['AWS_ACCESS_KEY_ID'], 'scoped')
+            job.credentials()
+            call.assert_called_with(['secrets/deletion-credentials'])

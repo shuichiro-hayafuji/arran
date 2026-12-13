@@ -174,9 +174,11 @@ func TestWithdrawalIntakeDisabledInAppComposition(t *testing.T) {
 	if !status.Requested || status.Deletion == nil || !*status.Deletion {
 		t.Fatal("status retry did not recover")
 	}
+	deniedWrite.Store(true)
 	if res := call(http.MethodPut, "/account-deletion-request"); res.Code != 200 {
-		t.Fatalf("new intake status %d", res.Code)
+		t.Fatalf("repeated request required a new write probe: %d", res.Code)
 	}
+	deniedWrite.Store(false)
 	assertStatus(true)
 	if !status.Requested || status.Deletion == nil || !*status.Deletion {
 		t.Fatal("combined intent missing")

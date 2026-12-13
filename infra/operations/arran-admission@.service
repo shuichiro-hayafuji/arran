@@ -17,5 +17,6 @@ KillMode=control-group
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
+InaccessiblePaths=-/opt/arran/secrets/deletion-credentials
 ReadWritePaths=/opt/arran/state
 UMask=0077

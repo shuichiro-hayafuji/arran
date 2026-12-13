@@ -55,7 +55,8 @@
 1. `/opt/arran` に同じリリースの `account-deletion`、`deletion-maintenance.sh`、`deletion_job.py`、`deletion_admission.py`、Compose定義と各運用スクリプトを配置する。DBに移行と `grant-runtime.sql` を適用する。保守CLIと下記プロバイダは root 所有の0700、`secrets/` と `state/` も root 所有の0700にする。AWS CLI v2 の `s3api put-object --if-none-match`、東京のバージョニング有効なバックアップバケット、短期ジョブ専用ロールの `deletion-head/<LedgerId>/*` に限った `s3:PutObject` を確認する。
 2. `secrets/deletion-binding.json` に `JournalTableArn`、`TableId`、`LedgerId` を設定する。独立保管した検証済みの最新記録を `state/deletion-head.json` に配置する。記録は `VerifiedUTC`、`TableId`、DynamoDB属性形式の `Head`（pk、sk、position、digest）を持つ。両ファイルは root 所有の0600。スナップショット復旧時はホストとDBの保存値を信用せず、別に保持した最新記録と照合する。
 3. `secrets/deletion-credentials` は引数なしで実行し、AWS credential_process 形式のJSON（Version=1、AccessKeyId、SecretAccessKey、SessionToken、RFC3339のExpiration）を標準出力だけに返す。残存時間は12分超、最大15分。権限は前述の台帳操作とhead・申込記録の追記だけに絞る。セッションの自動取得ができない場合は受付停止を維持する。APIやDBコンテナ、deploy.envには渡さない。
-4. 旧タイマーを無効化し、保守時間を確保する。監視と障害連絡先を整えた上で root で次を実行する。Persistentにより導入直後にも日次処理が走る可能性がある。初回は未処理の実申込がないことを確認する。
+4. ソケット用に `secrets/admission-credentials` を別に配置する。root所有の0700で、引数なし、JSON形式と有効期限は上記と同じ。STSの固定インラインセッションポリシーで `arn:aws:s3:::<バックアップバケット>/deletion-head/<LedgerId>/requests/*` への `s3:PutObject` のみ許可する。バケットと台帳IDは配備時に固定する。DynamoDB操作、headの書込、読取、削除、一覧取得を許可しない。ソケットサービスからは通常の `deletion-credentials` を隠す。専用の認証に失敗した場合は代替の権限を使わず、受付を閉じる。毎分の再保全と日次ジョブには従来のジョブ用認証を使う。配備時に認証先のロールとセッションポリシーを独立に確認し、専用権限で申込確認用の書込だけが成功し、台帳やheadへのアクセスは許可されないことを検証する。
+5. 旧タイマーを無効化し、保守時間を確保する。監視と障害連絡先を整えた上で root で次を実行する。Persistentにより導入直後にも日次処理が走る可能性がある。初回は未処理の実申込がないことを確認する。
 
 ```bash
 cd /opt/arran
@@ -96,11 +97,11 @@ systemctl list-timers arran-deletion.timer arran-deletion-health.timer
 
 APIだけに `run/deletion` を読み取り専用でマウントする。既存コンテナを更新し、`/run/arran-admission/admission.sock` に UID 10001 から接続できること、ほかのサービスにはマウントされないことを確認する。ホストでは root 所有のディレクトリを用意し、systemd がソケットを UID 10001、0600 で作成する。ホストとコンテナでUIDが一致する構成に限る。接続ごとに起動するサービスは相手のUIDと入力形式を検査する。APIにはAWS認証情報を渡さない。ソケットでは削除、DBの更新、任意のファイル操作はできない。
 
-- 受付状況の確認時は `READY` で短期認証を確認する。PUTごとにDBへの登録前に `PREPARE` で `deletion-head/<LedgerId>/requests/probes/<乱数32桁>.json` へ空のJSONオブジェクトを書き込み、S3の暗号化、チェックサム、バージョンIDを確認する。拒否・応答不明時は新規に登録しない。書き込み確認にはPUT料金と保存料がかかる。
-- DB確定直後と受付済みの照会時に `SEAL` を呼ぶ。ホストが本番DBの台帳ID、会員ID、ランダムな本人識別子、申込時刻、利用中で未処理の明示的な削除申込であることを読み取り専用で検査する。旧申込は対象外。保存する本文は空白・改行なしの `{"OwnerId":"<小文字16進32桁>","RequestedAt":"YYYY-MM-DDTHH:MM:SS.ffffffZ"}` だけ。会員ID、相談、取引の情報を含めない。
+- 受付状況の確認時は `READY` で短期認証を確認する。新規のPUTでは、DBの受付条件を再確認してから登録前に `PREPARE` で `deletion-head/<LedgerId>/requests/probes/<乱数32桁>.json` へ空のJSONオブジェクトを書き込み、S3の暗号化、チェックサム、バージョンIDを確認する。拒否・応答不明時は新規に登録しない。書き込み確認にはPUT料金と保存料がかかる。
+- 既存の明示申込の再送時は新しい確認用オブジェクトを作らず、保全結果だけを再確認する。再送時、DB確定直後、受付済みの照会時に `SEAL` を呼ぶ。ホストが本番DBの台帳ID、会員ID、ランダムな本人識別子、申込時刻、利用中で未処理の明示的な削除申込であることを読み取り専用で検査する。旧申込は対象外。保存する本文は空白・改行なしの `{"OwnerId":"<小文字16進32桁>","RequestedAt":"YYYY-MM-DDTHH:MM:SS.ffffffZ"}` だけ。会員ID、相談、取引の情報を含めない。
 - 保存先はバージョニング有効な同じバケットの `deletion-head/<LedgerId>/requests/<本文のSHA256小文字16進>-<乱数32桁>.json`。確認用の書き込みも申込記録も `AES256`、SHA256、`If-None-Match: *` を指定する。応答を検証した後、ホストの `state/deletion-receipts/` にバケット、キー、バージョンID、チェックサムを0600で保存する。既存の受領記録は同じ申込にだけ再利用する。
 - DB確定後の保全失敗・応答不明時は503を返す。受付成功も取消しも断定しない。本人による再照会に加え、毎分の確認と日次の停止前に未保全分を各回最大2件ずつ保全する。残りがあれば受付と日次処理は停止する。応答が失われた場合は別のキーに再送できる。受領記録が破損した場合は上書きせず、独立照合する。
-- 日次処理では保全サービスとの排他を取り、DB隔離後に全申込の受領記録を再検査する。ホストが本人識別子順に「本人識別子、半角空白、UTC申込時刻、改行」を連結してSHA256を計算し、`ARRAN_DELETION_SEALED_REQUESTS` で保守CLIに渡す。CLIはテーブルロック下で再計算する。不一致なら削除しない。停止中に未保全の申込が見つかった場合、同じDBの復旧手順で管理者がその申込も確認した後に限り、承認済みの `recover` が再保全できる。台帳に未記録の申込は次の日次処理に残す。
+- 日次処理の停止前検査と毎分の確認では、無効化済みの会員も含めて未処理の明示申込をすべて調べる。無効化済みの会員に該当する申込があれば、受付を閉じ、APIを停止せず保守を延期する。原因を調査し、会員を自動的に再有効化しない。日次処理では保全サービスとの排他を取り、DB隔離後に全申込の受領記録を再検査する。ホストが本人識別子順に「本人識別子、半角空白、UTC申込時刻、改行」を連結してSHA256を計算し、`ARRAN_DELETION_SEALED_REQUESTS` で保守CLIに渡す。CLIはテーブルロック下で再計算する。不一致なら削除しない。停止中に未保全の申込が見つかった場合、同じDBの復旧手順で管理者がその申込も確認した後に限り、承認済みの `recover` が再保全できる。台帳に未記録の申込は次の日次処理に残す。
 
 ## 復元時の申込照合
 

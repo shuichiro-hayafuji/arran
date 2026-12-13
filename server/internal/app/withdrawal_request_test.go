@@ -13,7 +13,10 @@ import (
 	"github.com/shuichirohayafuji/spendable-today/server/internal/identity"
 )
 
-type withdrawalStoreFake struct{ ids []int64 }
+type withdrawalStoreFake struct {
+	ids         []int64
+	unavailable bool
+}
 
 func (s *withdrawalStoreFake) AccountDeletionReceipt(_ context.Context, id int64) (string, string, error) {
 	return "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "2026-12-13T00:00:00.000000Z", nil
@@ -49,7 +52,7 @@ func fixtureAdmission(t *testing.T, deny, deniedWrite *atomic.Bool) admissionSoc
 	return admissionSocket(addr)
 }
 
-func (s *withdrawalStoreFake) AccountDeletionReady(context.Context) bool { return true }
+func (s *withdrawalStoreFake) AccountDeletionReady(context.Context) bool { return !s.unavailable }
 func (s *withdrawalStoreFake) WithdrawalStatus(_ context.Context, id int64) (bool, bool, error) {
 	s.ids = append(s.ids, id)
 	return false, false, nil
@@ -80,7 +83,16 @@ func TestWithdrawalRequestServiceBindsAuthenticatedOwner(t *testing.T) {
 	if _, _, err := service.WithdrawalStatus(identity.WithUser(context.Background(), 8)); err != nil {
 		t.Fatal(err)
 	}
-	if len(store.ids) != 2 || store.ids[0] != 3 || store.ids[1] != 8 {
+	if len(store.ids) != 3 || store.ids[0] != 3 || store.ids[1] != 3 || store.ids[2] != 8 {
 		t.Fatalf("wrong owners %v", store.ids)
+	}
+}
+
+func TestStaleDeletionHealthSkipsWriteProbe(t *testing.T) {
+	store := &withdrawalStoreFake{unavailable: true}
+	socket := fixtureAdmission(t, &atomic.Bool{}, &atomic.Bool{})
+	service := withdrawalRequestService{repository: store, enabled: true, preservation: socket}
+	if err := service.RequestAccountDeletion(identity.WithUser(context.Background(), 3)); err == nil || len(store.ids) != 1 {
+		t.Fatal("unready database reached admission")
 	}
 }

@@ -214,10 +214,25 @@ func (s withdrawalRequestService) RequestAccountDeletion(ctx context.Context) er
 	if userID <= 0 {
 		return errors.New("authenticated user required")
 	}
-	if !s.enabled || s.preservation.confirm(ctx, "PREPARE") != nil {
+	if !s.enabled {
 		return errors.New("withdrawal batch unavailable")
 	}
-	err := s.repository.RequestAccountDeletion(ctx, userID)
+	requested, deletion, err := s.repository.WithdrawalStatus(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if requested {
+		if !deletion {
+			return consultation.ErrRequestBusy
+		}
+		// The same authenticated request only needs receipt confirmation.
+		// Never create a second request if the observed one disappears.
+		return s.preserve(ctx, userID)
+	}
+	if !s.repository.AccountDeletionReady(ctx) || s.preservation.confirm(ctx, "PREPARE") != nil {
+		return errors.New("withdrawal batch unavailable")
+	}
+	err = s.repository.RequestAccountDeletion(ctx, userID)
 	if errors.Is(err, identity.ErrWithdrawalBlocked) {
 		return consultation.ErrRequestBusy
 	}

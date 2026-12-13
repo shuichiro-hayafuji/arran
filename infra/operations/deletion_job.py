@@ -38,8 +38,12 @@ def call(args, env=None, timeout=15):
 
 
 def credentials():
-    secure(PROVIDER, 0o700)
-    auth = json.loads(call([str(PROVIDER)]))
+    return provider_credentials(PROVIDER)
+
+
+def provider_credentials(provider):
+    secure(provider, 0o700)
+    auth = json.loads(call([str(provider)]))
     require(auth['Version'] == 1)
     for field in ('AccessKeyId', 'SecretAccessKey', 'SessionToken'):
         require(isinstance(auth[field], str) and auth[field].strip())

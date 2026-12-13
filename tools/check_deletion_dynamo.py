@@ -89,6 +89,16 @@ def main():
             check(len(rows) == 1 and rows == admission.pending(ledger, "1") and
                   not admission.pending(ledger, "2"), "admission owner mismatch")
             request = " ".join(rows[0][1:])
+        sql(host, "arran_batch", "UPDATE users SET is_active=false WHERE id=1")
+        with patch.object(admission.subprocess, "run", side_effect=local_query):
+            for user in (None, "1"):
+                try:
+                    admission.pending(ledger, user)
+                except ValueError:
+                    pass
+                else:
+                    raise RuntimeError("inactive owner skipped in preflight")
+        sql(host, "arran_batch", "UPDATE users SET is_active=true WHERE id=1")
         env = {**os.environ, "ARRAN_DELETION_TEST_SEALED": hashlib.sha256((request+"\n").encode()).hexdigest(),
                "ARRAN_DELETION_TEST_ENDPOINT": "http://"+address,
                "ARRAN_DELETION_TEST_PG": url, "ARRAN_DELETION_TEST_TOKEN": token,

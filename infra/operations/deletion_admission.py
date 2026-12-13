@@ -23,6 +23,7 @@ else:
 
 REQUEST = re.compile(r'([1-9][0-9]{0,18}) ([0-9a-f]{32}) ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z)')
 DIRECTORY = Path('state/deletion-receipts')
+ADMISSION_PROVIDER = Path('secrets/admission-credentials')
 
 
 def pending(ledger, user=None):
@@ -31,10 +32,10 @@ def pending(ledger, user=None):
     query = """BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL statement_timeout = '3s';
 SELECT ledger_id FROM account_deletion_binding WHERE singleton;
-SELECT w.user_id, u.evidence_owner_id,
+SELECT u.is_active, w.user_id, u.evidence_owner_id,
        to_char(w.requested_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
 FROM withdrawal_requests w JOIN users u ON u.id=w.user_id
-WHERE w.deletion_requested AND w.completed_at IS NULL AND u.is_active"""
+WHERE w.deletion_requested AND w.completed_at IS NULL"""
     if user is not None:
         job.require(re.fullmatch('[1-9][0-9]{0,18}', user) and int(user) < 2**63)
         query += ' AND w.user_id=' + user
@@ -46,7 +47,11 @@ WHERE w.deletion_requested AND w.completed_at IS NULL AND u.is_active"""
     job.require(lines and lines[0] == ledger)
     rows = []
     for line in lines[1:]:
-        match = REQUEST.fullmatch(line)
+        # Match the Go batch set. Never silently omit an inactive owner
+        # until after API shutdown, when recovery would see the same gap.
+        active, _, request = line.partition(' ')
+        job.require(active == 't')
+        match = REQUEST.fullmatch(request)
         job.require(match)
         rows.append(match.groups())
     return rows
@@ -104,6 +109,7 @@ def secure_directory():
     info = DIRECTORY.lstat()
     job.require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o700)
 
+
 def preserve(ledger, env, mode, request=None):
     job.require(mode in ('confirm', 'repair', 'verify') and (mode == 'confirm') == (request is not None))
     secure_directory()
@@ -131,7 +137,6 @@ def handle(command):
     for path in (job.CHECKPOINT.parent, job.BINDING.parent):
         job.secure(path, 0o700)
     job.secure(job.BINDING, 0o600)
-    job.secure(job.PROVIDER, 0o700)
     # Hold across DB read and upload. After writing the interlock the
     # maintenance job drains all admitted connections before DB isolation.
     with open('state/admission.lock', 'a') as lock:
@@ -145,15 +150,15 @@ def confirm(command, match):
     binding = json.loads(job.BINDING.read_text())
     ledger = binding['LedgerId']
     job.require(re.fullmatch('[0-9a-f]{32}', ledger))
+    env = job.provider_credentials(ADMISSION_PROVIDER)
     if command == 'READY':
         # Reject new requests if a fresh role cannot be obtained. The shorter
         # DB heartbeat separately requires the journal probe to have passed.
-        job.credentials()
         return
     if command == 'PREPARE':
-        probe_write(ledger, job.credentials())
+        probe_write(ledger, env)
         return
-    preserve(ledger, job.credentials(), 'confirm', match.groups())
+    preserve(ledger, env, 'confirm', match.groups())
 
 
 def serve(conn):
