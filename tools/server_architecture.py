@@ -31,6 +31,7 @@ ALLOWED_INTERNAL = {
     "internal/agentadapter": {"internal/domain"},
 	"internal/app": {
 		"internal/agentadapter",
+		"internal/evidencebridge",
 		"internal/application",
 		"internal/auth",
 		"internal/config",
@@ -259,6 +260,9 @@ def check_server_architecture(root, exceptions=DEPENDENCY_EXCEPTIONS):
                 )) and key != "internal/app":
                     rule = "A-S05"
                     message = "OpenAI and PostgreSQL implementations are composed only in internal/app"
+                elif key == "internal/app" and target == "internal/evidencebridge" and relative != "server/internal/app/recovery.go":
+                    rule = "A-S01"
+                    message = "the AWS recovery bridge is confined to the offline recovery composition"
                 elif key in ALLOWED_INTERNAL and target not in ALLOWED_INTERNAL[key]:
                     rule = "A-S01" if key != "internal/application" else "A-S02"
                     message = f"{key} must not depend on {target}"

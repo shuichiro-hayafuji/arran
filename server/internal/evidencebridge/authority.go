@@ -1,5 +1,5 @@
-// Package evidencebridge connects candidate components for testing only. It is
-// not used by the application; deployment trust and writer isolation are open.
+// Package evidencebridge connects offline recovery and candidate components.
+// The runtime does not grant publication or intake through this package.
 package evidencebridge
 
 import (

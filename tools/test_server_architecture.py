@@ -98,7 +98,11 @@ type Transaction struct {
                    f'package postgres\nimport "{INTERNAL_PREFIX}evidenceflow"\n'
                    f'import "{INTERNAL_PREFIX}restoreevidence"\n')
         self.assertEqual(self.check(root)[0], "PASS")
-        for importer, forbidden in (("evidenceflow", "evidenceauthority"),
+        self.write(root, "server/internal/app/recovery.go",
+                   f'package app\nimport "{INTERNAL_PREFIX}evidencebridge"\n')
+        self.assertEqual(self.check(root)[0], "PASS")
+        for importer, forbidden in (("app", "evidencebridge"),
+                                    ("evidenceflow", "evidenceauthority"),
                                     ("restoreevidence", "evidencebridge"),
                                     ("evidenceauthority", "application"),
                                     ("application", "evidencebridge")):

@@ -1,5 +1,5 @@
-// Package evidenceauthority contains unconnected DynamoDB authority/lease
-// building blocks. No application or release path uses this candidate.
+// Package evidenceauthority supplies table identity and lease checks to offline
+// recovery. These checks alone do not authorize a runtime cutover.
 package evidenceauthority
 
 import (
