@@ -30,7 +30,9 @@ DEPENDENCY_EXCEPTIONS = ()
 ALLOWED_INTERNAL = {
     "internal/agentadapter": {"internal/domain"},
 	"internal/app": {
+		"internal/deletionledger",
 		"internal/agentadapter",
+		"internal/evidencebridge",
 		"internal/application",
 		"internal/auth",
 		"internal/config",
@@ -48,12 +50,18 @@ ALLOWED_INTERNAL = {
     "internal/consultation": set(),
     "internal/csvimport": {"internal/domain"},
     "internal/domain": set(),
+    "internal/restoreevidence": set(),
+    "internal/evidenceauthority": set(),
+    "internal/deletionledger": set(),
+    "internal/evidenceflow": {"internal/restoreevidence"},
+    "internal/evidencebridge": {"internal/evidenceauthority", "internal/evidenceflow", "internal/restoreevidence"},
     "internal/handler": {"internal/application", "internal/consultation", "internal/domain"},
 	"internal/identity": set(),
 	"internal/infrastructure/notification": {"internal/domain"},
 	"internal/infrastructure/openai": {"internal/consultation"},
     "internal/infrastructure/persistence/postgres": {
         "internal/auth", "internal/consultation", "internal/domain", "internal/identity",
+        "internal/evidenceflow", "internal/restoreevidence",
     },
 	"internal/infrastructure/persistence/sqlite": {"internal/consultation", "internal/domain", "internal/identity"},
 }
@@ -192,6 +200,14 @@ def check_server_architecture(root, exceptions=DEPENDENCY_EXCEPTIONS):
         if path.name.endswith("_test.go"):
             continue
         source = path.read_text(encoding="utf-8")
+        test_support = "server/internal/evidenceauthority/open_test_support.go"
+        if relative == test_support:
+            if not source.startswith("//go:build evidence_test\n\n"):
+                errors.append(f"{relative}:1: A-S01: fake authority must require evidence_test")
+        elif re.search(r"\bOpenForTest\b", _strip_comments(source)):
+            errors.append(f"{relative}:1: A-S01: product code must not use fake authority")
+        if relative not in {test_support, "server/internal/evidenceauthority/lease.go", "server/internal/evidenceauthority/aws_fixed.go"} and re.search(r"\bopenInjected\b", _strip_comments(source)):
+            errors.append(f"{relative}:1: A-S01: injected authority is restricted to construction boundary")
         key = _package_key(server_root, path)
         package = _package(source)
         expected = _expected_package(key)
@@ -246,6 +262,9 @@ def check_server_architecture(root, exceptions=DEPENDENCY_EXCEPTIONS):
                 )) and key != "internal/app":
                     rule = "A-S05"
                     message = "OpenAI and PostgreSQL implementations are composed only in internal/app"
+                elif key == "internal/app" and target == "internal/evidencebridge" and relative != "server/internal/app/recovery.go":
+                    rule = "A-S01"
+                    message = "the AWS recovery bridge is confined to the offline recovery composition"
                 elif key in ALLOWED_INTERNAL and target not in ALLOWED_INTERNAL[key]:
                     rule = "A-S01" if key != "internal/application" else "A-S02"
                     message = f"{key} must not depend on {target}"

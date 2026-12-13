@@ -11,3 +11,5 @@
 詳細・料金・検証境界は [構成概要](overview.md) と [運用手順](../../infra/operations/README.md)。
 
 - A-I08: 初回権限は [専用bootstrap](../../infra/bootstrap/README.md) を管理者が作成する。通常配備roleは本番stackだけ、CF実行roleは本番資源だけを扱い、backup writerには管理者所有のpermissions boundaryを必須とする。生成元とJSON、公式権限照合、逸脱防止テストを同じ変更で更新する。
+
+削除台帳は [独立スタック](../../infra/operations/deletion-dynamo.md)で東京のDynamoDBとジョブ用ポリシーだけを管理する。本番アプリの再配備と削除台帳の寿命を分ける。テーブルの削除・置換時は保持し、既存の同意台帳やバックアップ権限を流用しない。

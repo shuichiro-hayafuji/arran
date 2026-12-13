@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"sort"
 	"strings"
@@ -23,6 +24,10 @@ var jst = time.FixedZone("Asia/Tokyo", 9*60*60)
 
 // IsNotFound is an application-level error mapping for HTTP transport.
 func IsNotFound(err error) bool { return errors.Is(err, domain.ErrNotFound) }
+
+// IsWithdrawalPreparing exposes the unconfirmed preparation boundary without
+// exposing persistence or treating it as an accepted withdrawal.
+func IsWithdrawalPreparing(err error) bool { return errors.Is(err, identity.ErrWithdrawalPreparing) }
 
 type Application struct {
 	imports            ImportManagementRepository
@@ -451,7 +456,13 @@ func (s *Application) notifyMonthlyLimit(ctx context.Context, usage domain.Consu
 		return
 	}
 	notifyErr := s.adminNotifier.NotifyMonthlyLimit(ctx, event)
-	_ = s.repository.CompleteMonthlyLimitNotification(ctx, event, notifyErr)
+	// Finish recording after caller cancellation only once delivery is known to
+	// have ended. Unknown outcomes remain sticky in the repository.
+	completion, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.repository.CompleteMonthlyLimitNotification(completion, event, notifyErr); err != nil {
+		log.Print("monthly notification completion could not be recorded")
+	}
 }
 
 // ContinueConsultation は元の相談文と今回の追加情報で助言を更新する。
@@ -537,7 +548,7 @@ func (s *Application) UpdateConsultationResult(
 	if errors.Is(extractErr, consultation.ErrConsentRequired) {
 		updated.MemoryExtractionStatus = "consent_required"
 	}
-	if errors.Is(extractErr, consultation.ErrConsentUnavailable) {
+	if errors.Is(extractErr, consultation.ErrConsentUnavailable) || errors.Is(extractErr, identity.ErrWithdrawalPreparing) {
 		updated.MemoryExtractionStatus = "consent_unavailable"
 	}
 	if errors.Is(extractErr, consultation.ErrAIOutcomeUnknown) {
@@ -681,7 +692,7 @@ func (s *Application) CreateMonthlyReview(
 	}
 	candidates, err := reviewAgent.Review(ctx, profile, dashboard, sanitizeForLLM(transactions), consultations, sanitizeReviewCandidates(local))
 	if err != nil {
-		if errors.Is(err, consultation.ErrConsentRequired) || errors.Is(err, consultation.ErrConsentUnavailable) || errors.Is(err, consultation.ErrAIOutcomeUnknown) {
+		if errors.Is(err, consultation.ErrConsentRequired) || errors.Is(err, consultation.ErrConsentUnavailable) || errors.Is(err, consultation.ErrAIOutcomeUnknown) || errors.Is(err, identity.ErrWithdrawalPreparing) {
 			return domain.MonthlyReview{}, err
 		}
 		candidates = local
