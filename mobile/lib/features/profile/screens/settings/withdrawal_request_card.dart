@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../../shared/widgets/app_information.dart' show deletionSchedule;
 import '../../../../core/network/api_client.dart' show ApiException;
 
 import '../../repository/withdrawal_request_repository.dart';
@@ -31,7 +32,7 @@ class _WithdrawalRequestCardState extends ConsumerState<WithdrawalRequestCard> {
         scrollable: true,
         title: const Text('退会とデータ削除を申し込む'),
         content: const Text(
-          'アカウントと、相談履歴や取引データを含む関連データの削除を申し込みます。削除したデータは元に戻せません。申し込みますか？',
+          'アカウントと、相談履歴や取引データを含む関連データの削除を申し込みます。削除したデータは元に戻せません。受付後は取り消せません。申し込みますか？',
         ),
         actions: [
           TextButton(
@@ -91,6 +92,7 @@ class _WithdrawalRequestCardState extends ConsumerState<WithdrawalRequestCard> {
             const Text(
               '退会と同時に、アカウントと相談履歴、取引データなどの削除を申し込みます。受付後は新しい相談と外部AIへの送信を停止します。削除したデータは元に戻せません。',
             ),
+            const Text(deletionSchedule),
             const Text('お問い合わせ'),
             const SelectableText('spendablepartner@gmail.com'),
             if (error != null && state.value?.requested != true) Text(error!),

@@ -64,11 +64,26 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    for (final detail in [
+      '毎日午前0時（日本時間）',
+      '完了が遅れる場合',
+      '受付後は取り消せません',
+      '受付状況を再確認',
+    ]) {
+      expect(find.textContaining(detail), findsOneWidget);
+    }
     final button = tester.widget<FilledButton>(find.byType(FilledButton));
     button.onPressed!();
     button.onPressed!();
     await tester.pumpAndSettle();
     expect(find.textContaining('削除を申し込みます。削除した'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.textContaining('受付後は取り消せません'),
+      ),
+      findsOneWidget,
+    );
     await tester.tap(find.text('戻る'));
     await tester.pumpAndSettle();
     expect(repository.submissions, 0);
