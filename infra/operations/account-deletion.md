@@ -20,6 +20,8 @@
 | `ARRAN_DELETION_LEDGER_ID` | 初回に固定した台帳識別子 |
 | `ARRAN_DELETION_EXPECTED_HEAD` | DynamoDBの日次実行と全方式の復元時に必須。独立保管した最新記録と照合済みの台帳先頭の digest（小文字16進64桁）。復元したDBや未検証の台帳から自動設定しない |
 
+本番のDynamoDB方式では、[申込保全と復元時の照合手順](deletion-dynamo.md)に従う。日次処理と同じDBの復旧は `deletion-maintenance.sh` を通し、保全済みの申込集合を照合する。手作業で申込集合のハッシュを渡さない。
+
 ## 削除と再試行
 
 API・worker・旧版の書き込み処理を停止し、実行中の外部送信とDB接続の終了を確認する。対象DBへの PUBLIC と arran_runtime の CONNECT を取り消して、移行者だけが保守接続できるようにする。台帳や対象DBの管理操作、バックアップ、復元と並行実行しない。

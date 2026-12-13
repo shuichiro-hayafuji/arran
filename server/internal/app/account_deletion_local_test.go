@@ -55,11 +55,19 @@ func TestDeletionReplayLocal(t *testing.T) {
 				t.Error("unlock")
 			}
 		}()
-		if !replay && head != "" {
+		sealed := os.Getenv("ARRAN_DELETION_TEST_SEALED")
+		if !replay && head == "" && !wantOK {
+			for _, bad := range []string{"", "0000000000000000000000000000000000000000000000000000000000000000"} {
+				if e = postgres.ApplyPreservedAccountDeletions(ctx, base+name+"?sslmode=disable", name, id, head, bad, false, j); e == nil || len(j.Owners()) != 0 {
+					t.Fatal("unpreserved request applied")
+				}
+			}
+			e = postgres.ApplyPreservedAccountDeletions(ctx, base+name+"?sslmode=disable", name, id, head, sealed, false, j)
+		} else if !replay && head != "" {
 			if !j.HasPrefix(1, j.Digest()) || j.HasPrefix(1, "unexpected") || j.HasPrefix(2, j.Digest()) {
 				t.Fatal("prior head mismatch")
 			}
-			e = postgres.RecoverAccountDeletions(ctx, base+name+"?sslmode=disable", name, id, head, j)
+			e = postgres.ApplyPreservedAccountDeletions(ctx, base+name+"?sslmode=disable", name, id, head, sealed, true, j)
 		} else {
 			e = postgres.ApplyAccountDeletions(ctx, base+name+"?sslmode=disable", name, id, head, os.Getenv("ARRAN_DELETION_TEST_TOKEN"), replay, j)
 		}

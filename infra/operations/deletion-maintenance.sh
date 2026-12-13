@@ -47,6 +47,10 @@ check_timers() {
 if [[ $1 = probe ]]; then
   # Revoke readiness immediately when the scheduler/provider cannot be verified.
   trap 'invalidate || true' EXIT
+  # Preserve committed requests even if the app never checks again, or a
+  # previous run has deferred while waiting for an independent receipt.
+  python3 -I ./deletion_job.py preserve arran '' >/dev/null
+  active arran-admission.socket
   check_timers
   [[ $(systemctl show arran-deletion.service --property=ActiveState --value) = inactive ]] || exit 1
   [[ $(systemctl show arran-deletion.service --property=Result --value) = success ]] || exit 1
@@ -74,6 +78,7 @@ if [[ $1 = recover ]]; then
   api_id=$(dc ps --all -q api)
   caddy_id=$(dc ps --all -q caddy)
 else
+  python3 -I ./deletion_job.py preserve arran '' >/dev/null
   verified=$(python3 -I ./deletion_job.py probe arran '')
   matches_db "$verified"
   api_id=$(dc ps -q api)
@@ -110,6 +115,8 @@ fail_closed() {
   sql postgres 'REVOKE CONNECT ON DATABASE arran FROM PUBLIC,arran_runtime' || true
 }
 trap fail_closed EXIT
+exec 9>state/admission.lock
+flock -w 30 9
 dc stop -t 45 caddy
 dc stop -t 90 api
 if [[ $1 = batch ]]; then

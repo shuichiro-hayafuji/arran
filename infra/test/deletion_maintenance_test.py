@@ -1,5 +1,8 @@
 """Run the host job with no Docker daemon, AWS identity, or real database."""
+import base64
 import hashlib
+import io
+import struct
 import json
 import os
 from pathlib import Path
@@ -7,7 +10,9 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from infra.operations import deletion_admission as admission
 
 from infra.operations import deletion_job as job
 
@@ -24,9 +29,10 @@ case $name in
       [[ $FAIL != job && -e state/deletion-blocked ]] || exit 1
     fi
     [[ $FAIL != credentials ]] || exit 1
+    [[ $FAIL != unsealed || $3 != preserve ]] || exit 1
     echo 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee 0' ;;
   systemctl)
-    if [[ $1 = is-active ]]; then [[ $FAIL != timer ]]
+    if [[ $1 = is-active ]]; then [[ $FAIL != timer ]] && [[ $FAIL != socket || $3 != arran-admission.socket ]]
     elif [[ $3 = --property=Result ]]; then echo success
     else echo inactive; fi ;;
   docker)
@@ -86,7 +92,7 @@ class MaintenanceTest(unittest.TestCase):
 
     def test_drains_before_batch_and_reopens_after_head(self):
         log = self.invoke()
-        calls = ('update --restart=no', 'stop -t 45 caddy', 'stop -t 90 api', 'REVOKE CONNECT', 'pg_stat_activity',
+        calls = ('deletion_job.py preserve', 'update --restart=no', 'flock -w 30 9', 'stop -t 45 caddy', 'stop -t 90 api', 'REVOKE CONNECT', 'pg_stat_activity',
                  'deletion_job.py batch', 'GRANT CONNECT', 'start aaaaaaaaaaaaaa', 'start cccccccccccccc', 'curl --fail', 'update --restart=unless-stopped')
         order = [log.index(c) for c in calls]
         self.assertEqual(order, sorted(order))
@@ -94,10 +100,14 @@ class MaintenanceTest(unittest.TestCase):
         self.assertGreater(log.rindex('ai_consent_inflight'), log.index('pg_stat_activity'))
         self.assertFalse((self.root / 'state/deletion-blocked').exists())
         self.assertIn('SET checked_at=clock_timestamp()', self.invoke('probe'))
-        for error in ('credentials', 'timer', 'known'):
+        for error in ('credentials', 'timer', 'known', 'socket', 'unsealed'):
             log = self.invoke('probe', error)
             self.assertIn("SET checked_at='epoch'", log)
             self.assertNotIn('SET checked_at=clock_timestamp()', log)
+
+    def test_background_repair_precedes_readiness_and_maintenance(self):
+        self.assertNotIn('stop -t', self.invoke(error='unsealed'))
+        self.assertIn('deletion_job.py preserve', self.invoke('probe', 'socket'))
 
     def test_global_pending_defers_maintenance_before_downtime(self):
         log = self.invoke(error='known')
@@ -224,3 +234,117 @@ class CheckpointTest(unittest.TestCase):
             args = call.call_args.args[0]
             self.assertEqual(args[args.index('--if-none-match') + 1], '*')
             self.assertTrue(args[args.index('--key') + 1].startswith('deletion-head/' + 'a'*32 + '/'))
+
+
+class AdmissionTest(unittest.TestCase):
+    ledger = 'a'*32
+    request = ('1', 'b'*32, '2026-12-10T15:01:02.123456Z')
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        for mock in (patch.object(admission, 'DIRECTORY', self.directory),
+                     patch.object(admission, 'secure_directory'), patch.object(job, 'secure'),
+                     patch.dict(os.environ, BACKUP_BUCKET='test')):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def upload(self, args, env, timeout):
+        self.assertEqual(args[:3], ['aws', 's3api', 'put-object'])
+        self.assertEqual(args[args.index('--if-none-match') + 1], '*')
+        self.assertEqual(args[args.index('--server-side-encryption') + 1], 'AES256')
+        self.assertEqual(timeout, 8)
+        body = Path(args[args.index('--body') + 1]).read_bytes()
+        self.assertEqual(json.loads(body), {'OwnerId': self.request[1], 'RequestedAt': self.request[2]})
+        checksum = base64.b64encode(hashlib.sha256(body).digest()).decode()
+        self.assertEqual(args[args.index('--checksum-sha256') + 1], checksum)
+        key = args[args.index('--key') + 1]
+        self.assertTrue(key.startswith('deletion-head/' + self.ledger + '/requests/' + hashlib.sha256(body).hexdigest() + '-'))
+        return json.dumps(dict(VersionId='version', ChecksumSHA256=checksum, ServerSideEncryption='AES256'))
+
+    def test_only_same_committed_request_gets_one_receipt(self):
+        with patch.object(admission, 'pending') as rows, patch.object(job, 'call', side_effect=self.upload) as upload:
+            for rows.return_value in ([], [('2', *self.request[1:])], [('1', 'c'*32, self.request[2])],
+                                      [(*self.request[:2], self.request[2].replace('123', '234'))]):
+                with self.assertRaises(ValueError):
+                    admission.preserve(self.ledger, {}, 'confirm', self.request)
+            rows.return_value = [self.request]
+            with self.assertRaises(ValueError):
+                admission.preserve(self.ledger, {}, 'verify')
+            upload.assert_not_called()
+            expected = hashlib.sha256((' '.join(self.request[1:]) + '\n').encode()).hexdigest()
+            for _ in range(2):
+                self.assertEqual(admission.preserve(self.ledger, {}, 'confirm', self.request), expected)
+            self.assertEqual(admission.preserve(self.ledger, {}, 'verify'), expected)
+            upload.assert_called_once()
+            saved = next(self.directory.glob('*.json'))
+            saved.write_text(json.dumps({**json.loads(saved.read_text()), 'VersionId': 'null'}))
+            with self.assertRaises(ValueError):
+                admission.preserve(self.ledger, {}, 'repair')
+            upload.assert_called_once()
+
+    def test_unknown_response_and_bad_version_never_count_as_success(self):
+        with patch.object(admission, 'pending', return_value=[self.request]), patch.object(job, 'call') as call:
+            def upload(*args, **kwargs):
+                data = json.loads(self.upload(*args, **kwargs))
+                if call.call_count == 1:
+                    raise TimeoutError
+                if call.call_count == 2:
+                    data['VersionId'] = 'null'
+                if call.call_count == 3:
+                    data['ChecksumSHA256'] = 'bad'
+                return json.dumps(data)
+            call.side_effect = upload
+            for error in (TimeoutError, ValueError, ValueError):
+                with self.assertRaises(error):
+                    admission.preserve(self.ledger, {}, 'repair')
+                self.assertFalse(list(self.directory.iterdir()))
+            admission.preserve(self.ledger, {}, 'repair')
+            keys = [a.args[0][a.args[0].index('--key') + 1] for a in call.call_args_list]
+            self.assertEqual(len(set(keys)), 4)
+            self.assertEqual(len({k[:-37] for k in keys}), 1)
+
+    def test_uid_frame_and_command_validation(self):
+        with patch.object(admission.socket, 'SO_PEERCRED', 17, create=True), patch.object(job, 'credentials') as creds:
+            conn = Mock()
+            conn.getsockopt.return_value = struct.pack('3i', 20, 10000, 10001)
+            with self.assertRaises(ValueError):
+                admission.serve(conn)
+            conn.getsockopt.return_value = struct.pack('3i', 20, 10001, 10001)
+            for data in (b'READY', b'READY\nREADY\n', b'DELETE 1\n', b'SEAL 1;abc\n', b'x'*129+b'\n'):
+                conn.makefile.return_value = io.BytesIO(data)
+                with self.assertRaises(ValueError):
+                    admission.serve(conn)
+            creds.assert_not_called()
+            conn.sendall.assert_not_called()
+            with patch.object(admission, 'handle') as handle:
+                conn.makefile.return_value = io.BytesIO(b'READY\n')
+                admission.serve(conn)
+                handle.assert_called_once_with('READY')
+                conn.sendall.assert_called_once_with(b'OK\n')
+
+    def test_read_only_query_rejects_missing_binding_and_bad_id(self):
+        with patch.object(admission.subprocess, 'run') as run:
+            with self.assertRaises(ValueError):
+                admission.pending(self.ledger, '1; SELECT 2')
+            run.assert_not_called()
+            run.return_value.stdout = 'c'*32 + '\n'
+            with self.assertRaises(ValueError):
+                admission.pending(self.ledger)
+            run.return_value.stdout = self.ledger + '\n' + ' '.join(self.request) + '\n'
+            self.assertEqual(admission.pending(self.ledger, '1'), [self.request])
+            sql = run.call_args.kwargs['input']
+            for term in ('READ ONLY', 'w.deletion_requested', 'w.completed_at IS NULL', 'u.is_active', 'w.user_id=1'):
+                self.assertIn(term, sql)
+
+    def test_preflight_probes_actual_write_without_personal_data(self):
+        def deny(args, env, timeout):
+            self.assertEqual(Path(args[args.index('--body')+1]).read_bytes(), b'{}')
+            self.assertRegex(args[args.index('--key')+1], '^deletion-head/' + self.ledger + r'/requests/probes/[0-9a-f]{32}\.json$')
+            self.assertEqual(args[args.index('--server-side-encryption')+1], 'AES256')
+            self.assertEqual(args[args.index('--if-none-match')+1], '*')
+            raise PermissionError
+        with patch.object(job, 'call', side_effect=deny), self.assertRaises(PermissionError):
+            admission.probe_write(self.ledger, {})
+        self.assertFalse(list(self.directory.iterdir()))

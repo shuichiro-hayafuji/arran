@@ -58,6 +58,9 @@ services:
         target: database_url
   api:
     <<: *api
+    volumes:
+      - ./api-entrypoint.sh:/app/entrypoint.sh:ro
+      - ./run/deletion:/run/arran-admission:ro
     secrets:
       - source: runtime_url
         target: database_url

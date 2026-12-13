@@ -44,7 +44,7 @@ def credentials():
     for field in ('AccessKeyId', 'SecretAccessKey', 'SessionToken'):
         require(isinstance(auth[field], str) and auth[field].strip())
     expiry = dt.datetime.fromisoformat(auth['Expiration'].replace('Z', '+00:00'))
-    require(dt.timedelta(minutes=12) < expiry - dt.datetime.now(UTC) <= dt.timedelta(hours=1))
+    require(dt.timedelta(minutes=12) < expiry - dt.datetime.now(UTC) <= dt.timedelta(minutes=15))
     # No profile fallback, custom endpoint, ambient login or persistent session.
     return dict(PATH=os.environ['PATH'], AWS_REGION='ap-northeast-1', AWS_PAGER='',
                 AWS_EC2_METADATA_DISABLED='true', AWS_CONFIG_FILE='/dev/null',
@@ -148,6 +148,14 @@ def execute(mode, database, address):
     require(arn and re.fullmatch('[0-9a-f]{32}', binding['LedgerId']) and binding['TableId']
             and saved['TableId'] == binding['TableId'])
     env = credentials()
+    # Operator-owned sibling; -I suppresses Python's automatic script search.
+    if mode in ('preserve', 'batch', 'recover'):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import deletion_admission
+        require(database == 'arran')
+        if mode == 'preserve':
+            deletion_admission.preserve(binding['LedgerId'], env, 'repair')
+            return
     head = get_head(binding, env)
     prior = {}
     if mode == 'recover':
@@ -156,6 +164,11 @@ def execute(mode, database, address):
     else:
         require(head == saved['Head'])
     count, digest = verify_head(binding, head)
+    if mode in ('batch', 'recover'):
+        # An in-flight request can commit during the initial drain. A manual
+        # recovery may seal it only after authorization on this same DB.
+        prior['ARRAN_DELETION_SEALED_REQUESTS'] = deletion_admission.preserve(
+            binding['LedgerId'], env, 'repair' if mode == 'recover' else 'verify')
     if mode != 'probe':
         require(ipaddress.IPv4Address(address).is_private)
         token = ''

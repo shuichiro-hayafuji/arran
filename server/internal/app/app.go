@@ -41,6 +41,10 @@ func Migrate(ctx context.Context, cfg config.Config) error {
 }
 
 func New(ctx context.Context, cfg config.Config) (*App, error) {
+	return newWithAdmission(ctx, cfg, admissionSocket("/run/arran-admission/admission.sock"))
+}
+
+func newWithAdmission(ctx context.Context, cfg config.Config, preservation admissionSocket) (*App, error) {
 	repo, err := postgres.Open(ctx, cfg.DatabaseURL, cfg.AutoMigrate())
 	if err != nil {
 		return nil, err
@@ -79,7 +83,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	return &App{
 		Server: &http.Server{
 			Addr:              cfg.APIAddr,
-			Handler:           auth.New(repo).Wrap(handler.NewWithServices(apiApplication, consentService{consentGate}, withdrawalRequestService{repository: repo, enabled: cfg.AccountDeletionEnabled && !cfg.WithdrawalBatchEnabled})),
+			Handler:           auth.New(repo).Wrap(handler.NewWithServices(apiApplication, consentService{consentGate}, withdrawalRequestService{repository: repo, preservation: preservation, enabled: cfg.AccountDeletionEnabled && !cfg.WithdrawalBatchEnabled})),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       30 * time.Second,
 			WriteTimeout:      30 * time.Second,
@@ -175,12 +179,14 @@ type withdrawalRequestService struct {
 		WithdrawalStatus(context.Context, int64) (bool, bool, error)
 		RequestAccountDeletion(context.Context, int64) error
 		AccountDeletionReady(context.Context) bool
+		AccountDeletionReceipt(context.Context, int64) (string, string, error)
 	}
-	enabled bool
+	enabled      bool
+	preservation admissionSocket
 }
 
 func (s withdrawalRequestService) WithdrawalAcceptanceEnabled(ctx context.Context) bool {
-	return s.enabled && s.repository.AccountDeletionReady(ctx)
+	return s.enabled && s.repository.AccountDeletionReady(ctx) && s.preservation.confirm(ctx, "READY") == nil
 }
 
 func (s withdrawalRequestService) WithdrawalStatus(ctx context.Context) (bool, bool, error) {
@@ -188,21 +194,37 @@ func (s withdrawalRequestService) WithdrawalStatus(ctx context.Context) (bool, b
 	if userID <= 0 {
 		return false, false, errors.New("authenticated user required")
 	}
-	return s.repository.WithdrawalStatus(ctx, userID)
+	requested, deletion, err := s.repository.WithdrawalStatus(ctx, userID)
+	if err == nil && requested && deletion {
+		if err = s.preserve(ctx, userID); err != nil {
+			return false, false, err
+		}
+	}
+	return requested, deletion, err
+}
+func (s withdrawalRequestService) preserve(ctx context.Context, id int64) error {
+	owner, at, err := s.repository.AccountDeletionReceipt(ctx, id)
+	if err != nil {
+		return err
+	}
+	return s.preservation.confirm(ctx, fmt.Sprintf("SEAL %d %s %s", id, owner, at))
 }
 func (s withdrawalRequestService) RequestAccountDeletion(ctx context.Context) error {
 	userID := identity.UserID(ctx)
 	if userID <= 0 {
 		return errors.New("authenticated user required")
 	}
-	if !s.enabled {
+	if !s.enabled || s.preservation.confirm(ctx, "PREPARE") != nil {
 		return errors.New("withdrawal batch unavailable")
 	}
 	err := s.repository.RequestAccountDeletion(ctx, userID)
 	if errors.Is(err, identity.ErrWithdrawalBlocked) {
 		return consultation.ErrRequestBusy
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return s.preserve(ctx, userID)
 }
 
 // RunWithdrawalBatch executes a one-off scheduled run using the runtime DB role.

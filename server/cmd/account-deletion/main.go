@@ -46,7 +46,7 @@ func run() bool {
 	if os.Args[1] == "recover" && err != nil {
 		return false
 	}
-	position, digest, err := app.RunAccountDeletion(ctx, target, ledger, os.Args[2], os.Getenv("ARRAN_DELETION_LEDGER_ID"), os.Getenv("ARRAN_DELETION_EXPECTED_HEAD"), os.Getenv("ARRAN_DELETION_RESTORE_TOKEN"), os.Args[1], prior, os.Getenv("ARRAN_DELETION_PRIOR_DIGEST"))
+	position, digest, err := app.RunAccountDeletion(ctx, target, ledger, os.Args[2], os.Getenv("ARRAN_DELETION_LEDGER_ID"), os.Getenv("ARRAN_DELETION_EXPECTED_HEAD"), os.Getenv("ARRAN_DELETION_RESTORE_TOKEN"), os.Args[1], prior, os.Getenv("ARRAN_DELETION_PRIOR_DIGEST"), os.Getenv("ARRAN_DELETION_SEALED_REQUESTS"))
 	if err != nil {
 		return false
 	}

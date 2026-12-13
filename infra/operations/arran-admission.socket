@@ -1,0 +1,15 @@
+[Unit]
+Description=Arran deletion request confirmation socket
+
+[Socket]
+ListenStream=/opt/arran/run/deletion/admission.sock
+SocketUser=10001
+SocketMode=0600
+DirectoryMode=0755
+Accept=yes
+MaxConnections=4
+Backlog=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -2,12 +2,52 @@ package app
 
 import (
 	"context"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/shuichirohayafuji/spendable-today/server/internal/identity"
 )
 
 type withdrawalStoreFake struct{ ids []int64 }
+
+func (s *withdrawalStoreFake) AccountDeletionReceipt(_ context.Context, id int64) (string, string, error) {
+	return "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "2026-12-13T00:00:00.000000Z", nil
+}
+
+func fixtureAdmission(t *testing.T, deny, deniedWrite *atomic.Bool) admissionSocket {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "arran-admit-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	addr := filepath.Join(dir, "test.sock")
+	listener, err := net.Listen("unix", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			request, _ := io.ReadAll(c)
+			msg := string(request)
+			if msg == "READY\n" || (msg == "PREPARE\n" && !deniedWrite.Load()) || (!deny.Load() && strings.HasPrefix(msg, "SEAL ")) {
+				io.WriteString(c, "OK\n")
+			}
+			c.Close()
+		}
+	}()
+	return admissionSocket(addr)
+}
 
 func (s *withdrawalStoreFake) AccountDeletionReady(context.Context) bool { return true }
 func (s *withdrawalStoreFake) WithdrawalStatus(_ context.Context, id int64) (bool, bool, error) {
@@ -20,7 +60,8 @@ func (s *withdrawalStoreFake) RequestAccountDeletion(_ context.Context, id int64
 }
 func TestWithdrawalRequestServiceBindsAuthenticatedOwner(t *testing.T) {
 	store := &withdrawalStoreFake{}
-	service := withdrawalRequestService{repository: store, enabled: true}
+	var deny atomic.Bool
+	service := withdrawalRequestService{repository: store, enabled: true, preservation: fixtureAdmission(t, &deny, &deny)}
 	if err := (withdrawalRequestService{repository: store}).RequestAccountDeletion(identity.WithUser(context.Background(), 1)); err == nil {
 		t.Fatal("request accepted when the batch is disabled")
 	}

@@ -52,15 +52,18 @@
 
 単一の Lightsail ホストで、API コンテナ内に全 worker があり、DBに別の書き込み元がない構成に限る。通常API、旧タイマー、バックアップ用IAMには台帳への権限を与えない。
 
-1. `/opt/arran` に同じリリースの `account-deletion`、`deletion-maintenance.sh`、`deletion_job.py`、Compose定義と各運用スクリプトを配置する。DBに移行と `grant-runtime.sql` を適用する。保守CLIと下記プロバイダは root 所有の0700、`secrets/` と `state/` も root 所有の0700にする。AWS CLI v2 の `s3api put-object --if-none-match`、東京のバージョニング有効なバックアップバケット、短期ジョブ専用ロールの `deletion-head/<LedgerId>/*` に限った `s3:PutObject` を確認する。
+1. `/opt/arran` に同じリリースの `account-deletion`、`deletion-maintenance.sh`、`deletion_job.py`、`deletion_admission.py`、Compose定義と各運用スクリプトを配置する。DBに移行と `grant-runtime.sql` を適用する。保守CLIと下記プロバイダは root 所有の0700、`secrets/` と `state/` も root 所有の0700にする。AWS CLI v2 の `s3api put-object --if-none-match`、東京のバージョニング有効なバックアップバケット、短期ジョブ専用ロールの `deletion-head/<LedgerId>/*` に限った `s3:PutObject` を確認する。
 2. `secrets/deletion-binding.json` に `JournalTableArn`、`TableId`、`LedgerId` を設定する。独立保管した検証済みの最新記録を `state/deletion-head.json` に配置する。記録は `VerifiedUTC`、`TableId`、DynamoDB属性形式の `Head`（pk、sk、position、digest）を持つ。両ファイルは root 所有の0600。スナップショット復旧時はホストとDBの保存値を信用せず、別に保持した最新記録と照合する。
-3. `secrets/deletion-credentials` は引数なしで実行し、AWS credential_process 形式のJSON（Version=1、AccessKeyId、SecretAccessKey、SessionToken、RFC3339のExpiration）を標準出力だけに返す。残存時間は12分超、最大60分。権限は前述の台帳とheadの追記だけに絞る。セッションの自動取得ができない場合は受付停止を維持する。APIやDBコンテナ、deploy.envには渡さない。
+3. `secrets/deletion-credentials` は引数なしで実行し、AWS credential_process 形式のJSON（Version=1、AccessKeyId、SecretAccessKey、SessionToken、RFC3339のExpiration）を標準出力だけに返す。残存時間は12分超、最大15分。権限は前述の台帳操作とhead・申込記録の追記だけに絞る。セッションの自動取得ができない場合は受付停止を維持する。APIやDBコンテナ、deploy.envには渡さない。
 4. 旧タイマーを無効化し、保守時間を確保する。監視と障害連絡先を整えた上で root で次を実行する。Persistentにより導入直後にも日次処理が走る可能性がある。初回は未処理の実申込がないことを確認する。
 
 ```bash
 cd /opt/arran
+install -d -o root -g root -m 0755 run run/deletion
+install -m 0644 arran-admission.socket arran-admission@.service /etc/systemd/system/
 install -m 0644 arran-deletion{,-health}.{timer,service} /etc/systemd/system/
 systemctl daemon-reload
+systemctl enable --now arran-admission.socket
 systemctl enable --now arran-deletion.timer arran-deletion-health.timer
 systemctl start arran-deletion.service
 systemctl start arran-deletion-health.service
@@ -71,7 +74,7 @@ systemctl list-timers arran-deletion.timer arran-deletion-health.timer
 
 停止後の失敗は自動再試行しない。公開停止とDB隔離を確認し、`journalctl -u arran-deletion.service` を調べる。台帳だけが先に進んだ場合は全書込元の停止・旧認証失効を確認し、独立保管したheadまでの履歴、その後の追記、対象申込、DB適用位置、ロックを照合する。差異が説明できない状態でheadや停止記録を上書きしない。管理者が差分の真正性を確認して最新headを独立保管し、隔離した同じDBに対して再適用する。DBと台帳の一致を確認するまで停止記録を解除しない。
 
-準備確認は毎分、タイマー、当日のリリース別成功記録、短期認証、削除保護、PITR、ロック、台帳の位置、期限超過の未処理申込を検査する。失敗時はDBのヘルス情報を無効にする。検査プロセスが停止しても100秒で失効する。確認後の障害や翌日の成功は保証しない。受付は別設定の `ACCOUNT_DELETION_ENABLED` で制御し、旧設定やヘルス情報だけでは開けない。処理前の申込の独立保全と[公開前の条件](../../docs/product/account-deletion.md)を満たすまで無効のままにする。
+準備確認は毎分、タイマー、当日のリリース別成功記録、短期認証、削除保護、PITR、ロック、台帳の位置、期限超過の未処理申込を検査する。失敗時はDBのヘルス情報を無効にする。検査プロセスが停止しても100秒で失効する。確認後の障害や翌日の成功は保証しない。受付は別設定の `ACCOUNT_DELETION_ENABLED` で制御し、旧設定やヘルス情報だけでは開けない。処理前の申込の独立保全を本番で確認し、[公開前の条件](../../docs/product/account-deletion.md)を満たすまで無効のままにする。
 
 ### 不確定な送信があるとき
 
@@ -88,3 +91,20 @@ systemctl list-timers arran-deletion.timer arran-deletion-health.timer
 3. 管理者が照合した結果を `state/deletion-recovery.json` に root 所有の0600で用意する。JSONのキーは `Incident`（停止記録の先頭行）、`TableId`、`PriorHead`（既存の独立記録）、`Head`（検証済みの最新記録）、`StoppedAPI`、`ExternalWork` の6つだけ。両headは上記のDynamoDB属性形式。`StoppedAPI` は停止記録にあるAPIコンテナに対し `docker inspect --format '{{.State.Status}} {{.State.Running}} {{.State.Pid}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.State.FinishedAt}}' "$api_id"` で確認した文字列を使う。終了コード137やOOMのときも、終了状態が `exited false 0` で始まり、停止原因、送信先での処理結果とDBの未完了処理を独立に照合し、未確定分がないと判断できた場合だけ、その終了コード・OOMの有無・終了時刻と `ExternalWork` の値 `independently-reconciled` を明示する。終了状態を消すための再起動、未確定分の削除、承認の自動生成は禁止する。既存ファイルや過去の承認記録も上書きしない。
 4. タイマーが有効で旧処理が無効なことを確認し、rootで `cd /opt/arran` 後に `./deletion-maintenance.sh recover` を一度だけ実行する。停止記録のクラスタ識別子、DBのOID、台帳ID、各コンテナ、リリースと照合する。承認は使用時に別名で保存する。元DBで未適用の台帳記録には本人の明示申込を要求し、既に確定した履歴だけを再適用する。新たな対象を台帳に追記しない。中断時は停止と隔離を確認し、使用済みの承認を流用せず照合からやり直す。
 5. DB確定後、最新headの一致、新しいS3バージョンとローカル記録の保存、runtimeのCONNECTの復帰、API、Caddy、HTTPSの正常応答、停止記録の解除、両コンテナの再起動設定 `unless-stopped` を確認する。再起動設定だけ戻らなかった場合は、検証済みの同じコンテナへの設定を復旧し、再度確認する。通常の日次処理の成功記録は引き継がない。未処理分を点検し、通常の日次処理と準備検査が改めて成功するまで受付を開かない。
+
+## 受付から深夜の処理までの保全
+
+APIだけに `run/deletion` を読み取り専用でマウントする。既存コンテナを更新し、`/run/arran-admission/admission.sock` に UID 10001 から接続できること、ほかのサービスにはマウントされないことを確認する。ホストでは root 所有のディレクトリを用意し、systemd がソケットを UID 10001、0600 で作成する。ホストとコンテナでUIDが一致する構成に限る。接続ごとに起動するサービスは相手のUIDと入力形式を検査する。APIにはAWS認証情報を渡さない。ソケットでは削除、DBの更新、任意のファイル操作はできない。
+
+- 受付状況の確認時は `READY` で短期認証を確認する。PUTごとにDBへの登録前に `PREPARE` で `deletion-head/<LedgerId>/requests/probes/<乱数32桁>.json` へ空のJSONオブジェクトを書き込み、S3の暗号化、チェックサム、バージョンIDを確認する。拒否・応答不明時は新規に登録しない。書き込み確認にはPUT料金と保存料がかかる。
+- DB確定直後と受付済みの照会時に `SEAL` を呼ぶ。ホストが本番DBの台帳ID、会員ID、ランダムな本人識別子、申込時刻、利用中で未処理の明示的な削除申込であることを読み取り専用で検査する。旧申込は対象外。保存する本文は空白・改行なしの `{"OwnerId":"<小文字16進32桁>","RequestedAt":"YYYY-MM-DDTHH:MM:SS.ffffffZ"}` だけ。会員ID、相談、取引の情報を含めない。
+- 保存先はバージョニング有効な同じバケットの `deletion-head/<LedgerId>/requests/<本文のSHA256小文字16進>-<乱数32桁>.json`。確認用の書き込みも申込記録も `AES256`、SHA256、`If-None-Match: *` を指定する。応答を検証した後、ホストの `state/deletion-receipts/` にバケット、キー、バージョンID、チェックサムを0600で保存する。既存の受領記録は同じ申込にだけ再利用する。
+- DB確定後の保全失敗・応答不明時は503を返す。受付成功も取消しも断定しない。本人による再照会に加え、毎分の確認と日次の停止前に未保全分を各回最大2件ずつ保全する。残りがあれば受付と日次処理は停止する。応答が失われた場合は別のキーに再送できる。受領記録が破損した場合は上書きせず、独立照合する。
+- 日次処理では保全サービスとの排他を取り、DB隔離後に全申込の受領記録を再検査する。ホストが本人識別子順に「本人識別子、半角空白、UTC申込時刻、改行」を連結してSHA256を計算し、`ARRAN_DELETION_SEALED_REQUESTS` で保守CLIに渡す。CLIはテーブルロック下で再計算する。不一致なら削除しない。停止中に未保全の申込が見つかった場合、同じDBの復旧手順で管理者がその申込も確認した後に限り、承認済みの `recover` が再保全できる。台帳に未記録の申込は次の日次処理に残す。
+
+## 復元時の申込照合
+
+1. 受付、保全ソケット、全書込処理を停止し、処理中のサービス終了と候補DBの隔離を確認する。最新の独立headと台帳全履歴を照合する。ジョブと別の管理用権限で `aws s3api list-object-versions --bucket "$BACKUP_BUCKET" --prefix "deletion-head/$ledger/requests/"` の全ページを取得する。キー、VersionId、削除マーカーを確認する。通常ジョブに読取権限を追加しない。
+2. 各版を `get-object --version-id` と `--checksum-mode ENABLED` で取得し、暗号化・内容・SHA256・キー・バージョンと元ホストの受領記録を照合する。確認用の `probes/` は形式と内容が正しいものだけ除外する。異なるキーで本文が同一の再送は1件と数える。同じ本人識別子に異なる時刻、同じキーの複数版、削除マーカー、欠落、未知の形式、出所不明の記録があれば停止する。
+3. 処理済みの本人識別子は台帳に照らして再削除を確認する。未処理分は元DBと復元候補DBで明示申込の本人識別子と時刻を双方向に照合する。バックアップ取得後の申込が復元候補に存在しない場合も、公開と自動削除を禁止する。S3だけから申込を作成せず、旧申込を変換しない。最新の元DBと独立記録から整合性を確認できる候補を用意し直す。元DBや証跡を失って照合できない場合も停止を維持する。
+4. 公開前に一覧と独立headの最新性を再確認する。同意撤回と未確定の外部送信の照合も必要で、申込照合だけで `restore-cutover.sh` の停止を解除しない。

@@ -26,5 +26,11 @@ assert config['networks']['backend']['internal'] is True
 assert services['db']['healthcheck']['test'][1].endswith(' -d postgres')
 assert set(services['db']['networks']) == {'backend'}
 assert services['api']['read_only'] is True
+for name, service in services.items():
+    mounts = [v for v in service.get('volumes', []) if v['target'] == '/run/arran-admission']
+    if name == 'api':
+        assert len(mounts) == 1 and mounts[0]['read_only'] and mounts[0]['source'] == str(root/'run/deletion')
+    else:
+        assert not mounts
 assert services['api']['tmpfs'] == ['/tmp:size=32m,mode=1777']
 print('PASS: Compose public ports, role separation, production mode and DB network isolation')

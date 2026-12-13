@@ -10,7 +10,7 @@ import (
 )
 
 // RunAccountDeletion is composed exclusively for the offline maintenance command.
-func RunAccountDeletion(ctx context.Context, target, ledger, name, id, head, token, mode string, priorCount int, priorDigest string) (position int, digest string, result error) {
+func RunAccountDeletion(ctx context.Context, target, ledger, name, id, head, token, mode string, priorCount int, priorDigest, sealed string) (position int, digest string, result error) {
 	if mode != "batch" && mode != "replay" && mode != "recover" {
 		return 0, "", errors.New("unsupported operation")
 	}
@@ -29,13 +29,13 @@ func RunAccountDeletion(ctx context.Context, target, ledger, name, id, head, tok
 		if head != j.Digest() {
 			return 0, "", errors.New("independent head mismatch")
 		}
-		if mode == "recover" {
-			if !j.HasPrefix(priorCount, priorDigest) {
+		if replay {
+			err = postgres.ApplyAccountDeletions(ctx, target, name, id, head, token, true, j)
+		} else {
+			if mode == "recover" && !j.HasPrefix(priorCount, priorDigest) {
 				return 0, "", errors.New("prior head mismatch")
 			}
-			err = postgres.RecoverAccountDeletions(ctx, target, name, id, head, j)
-		} else {
-			err = postgres.ApplyAccountDeletions(ctx, target, name, id, head, token, replay, j)
+			err = postgres.ApplyPreservedAccountDeletions(ctx, target, name, id, head, sealed, mode == "recover", j)
 		}
 		if err != nil {
 			return 0, "", err
