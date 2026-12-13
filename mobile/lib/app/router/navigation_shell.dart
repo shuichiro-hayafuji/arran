@@ -20,7 +20,7 @@ class NavigationShell extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(
         title: const Text(
-          'Spendable Partner',
+          '支出管理AI',
           style: TextStyle(fontWeight: FontWeight.w800),
         ),
       ),
