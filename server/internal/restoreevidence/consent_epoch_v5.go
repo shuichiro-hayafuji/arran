@@ -5,10 +5,18 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"unicode/utf8"
 )
 
 // maxConsentEpochV5History bounds both append and whole-history validation.
 const maxConsentEpochV5History uint64 = 100000
+
+// With at most one state per event, retained version text stays under 16 MiB.
+const maxConsentEpochV5PolicyBytes = 80
+
+func validConsentEpochV5Policy(policy string) bool {
+	return policy != "" && len(policy) <= maxConsentEpochV5PolicyBytes && utf8.ValidString(policy)
+}
 
 // ConsentEpochV5 is an unconnected history contract, not an authorization or
 // a proof that the caller's head is current. Only exclusively v5 histories
@@ -139,7 +147,7 @@ func replayConsentEpochV5(head Head, history []ConsentEpochV5) (map[string]conse
 	previous := ""
 	var pendingTotal uint64
 	for i, e := range history {
-		if e.Version != 5 || e.LedgerID != head.LedgerID || e.Generation != uint64(i)+1 || !validID(e.OwnerID) || !validID(e.OperationID) || e.Previous != previous || !validDigest(e.Digest) || ConsentEpochV5Digest(e) != e.Digest || operations[e.OperationID] {
+		if !validConsentEpochV5Policy(e.PolicyVersion) || e.Version != 5 || e.LedgerID != head.LedgerID || e.Generation != uint64(i)+1 || !validID(e.OwnerID) || !validID(e.OperationID) || e.Previous != previous || !validDigest(e.Digest) || ConsentEpochV5Digest(e) != e.Digest || operations[e.OperationID] {
 			return nil, 0, errConsentEpochUnconfirmed
 		}
 		minimum, maximum, ok := consentEpochV5PendingBounds(uint64(i), e.Kind)
@@ -150,19 +158,19 @@ func replayConsentEpochV5(head Head, history []ConsentEpochV5) (map[string]conse
 		o := owners[e.OwnerID]
 		switch e.Kind {
 		case "consent_granted":
-			if e.RelatedOperationID != "" || e.PolicyVersion == "" || o.pending != 0 || e.ExpectedEpoch != o.epoch || o.epoch == ^uint64(0) {
+			if e.RelatedOperationID != "" || o.pending != 0 || e.ExpectedEpoch != o.epoch || o.epoch == ^uint64(0) {
 				return nil, 0, errConsentEpochUnconfirmed
 			}
 			o.epoch++
 			o.policy = e.PolicyVersion
 		case "consent_withdrawn":
-			if e.RelatedOperationID != "" || e.PolicyVersion == "" || e.ExpectedEpoch != o.epoch || o.epoch == ^uint64(0) {
+			if e.RelatedOperationID != "" || e.ExpectedEpoch != o.epoch || o.epoch == ^uint64(0) {
 				return nil, 0, errConsentEpochUnconfirmed
 			}
 			o.epoch++
 			o.policy = ""
 		case "send_started":
-			if e.RelatedOperationID != "" || e.PolicyVersion == "" || e.PolicyVersion != o.policy || e.ExpectedEpoch != o.epoch || o.pending == ^uint64(0) {
+			if e.RelatedOperationID != "" || e.PolicyVersion != o.policy || e.ExpectedEpoch != o.epoch || o.pending == ^uint64(0) {
 				return nil, 0, errConsentEpochUnconfirmed
 			}
 			o.pending++

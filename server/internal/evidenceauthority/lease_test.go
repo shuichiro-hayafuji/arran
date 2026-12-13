@@ -173,3 +173,17 @@ func TestAuthorityAndLeaseFailClosed(t *testing.T) {
 		t.Fatal("ambiguous acquisition created second holder")
 	}
 }
+
+func TestFencedClientValidUsesItsOwnLease(t *testing.T) {
+	db := &fakeDB{token: "observed"}
+	client := (&Lease{authority: &Authority{db: db}, token: db.token}).Client()
+	if client.Valid(context.Background()) != nil {
+		t.Fatal("valid lease rejected")
+	}
+	db.token = "other"
+	for _, c := range []*FencedClient{client, nil, {}, (&Lease{}).Client()} {
+		if c.Valid(context.Background()) == nil {
+			t.Fatal("lost or empty lease accepted")
+		}
+	}
+}

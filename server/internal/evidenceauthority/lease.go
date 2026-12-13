@@ -103,7 +103,7 @@ func (l *Lease) Valid(ctx context.Context) error {
 		return ErrUnconfirmed
 	}
 	v, ok := out.Item["token"].(*types.AttributeValueMemberS)
-	if !ok || v.Value != l.token {
+	if !ok || v == nil || v.Value != l.token {
 		return ErrUnconfirmed
 	}
 	return nil
@@ -201,4 +201,13 @@ func (f *FencedClient) TransactWriteItems(ctx context.Context, in *dynamodb.Tran
 		return nil, ErrUnconfirmed
 	}
 	return out, nil
+}
+
+// Valid checks the same lease used by this client's reads and writes. It is
+// only an observation and cannot protect a subsequent write or cutover.
+func (f *FencedClient) Valid(ctx context.Context) error {
+	if f == nil || f.lease == nil {
+		return ErrUnconfirmed
+	}
+	return f.lease.Valid(ctx)
 }

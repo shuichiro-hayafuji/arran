@@ -17,7 +17,7 @@ func consentEpochV5Key(ledger, kind, id string) string {
 }
 
 func validConsentEpochV5(e ConsentEpochV5) bool {
-	return e.Version == 5 && validID(e.LedgerID) && validID(e.OwnerID) && validID(e.OperationID) && e.PolicyVersion != "" && ((e.RelatedOperationID == "" && (e.Kind == "consent_granted" || e.Kind == "consent_withdrawn" || e.Kind == "send_started")) || (e.Kind == "send_completed" && validID(e.RelatedOperationID) && e.RelatedOperationID != e.OperationID)) && e.Generation > 0 && e.ExpectedEpoch != ^uint64(0) && ((e.Generation == 1 && e.Previous == "") || (e.Generation > 1 && validDigest(e.Previous))) && validDigest(e.Digest) && ConsentEpochV5Digest(e) == e.Digest
+	return e.Version == 5 && validID(e.LedgerID) && validID(e.OwnerID) && validID(e.OperationID) && validConsentEpochV5Policy(e.PolicyVersion) && ((e.RelatedOperationID == "" && (e.Kind == "consent_granted" || e.Kind == "consent_withdrawn" || e.Kind == "send_started")) || (e.Kind == "send_completed" && validID(e.RelatedOperationID) && e.RelatedOperationID != e.OperationID)) && e.Generation > 0 && e.ExpectedEpoch != ^uint64(0) && ((e.Generation == 1 && e.Previous == "") || (e.Generation > 1 && validDigest(e.Previous))) && validDigest(e.Digest) && ConsentEpochV5Digest(e) == e.Digest
 }
 
 func consentEpochV5Item(key string, e ConsentEpochV5) map[string]types.AttributeValue {
