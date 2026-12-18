@@ -78,6 +78,20 @@ void main() {
           await tester.pumpAndSettle();
           final dialog = find.byType(Dialog);
           expect(dialog, findsOneWidget);
+          for (final notice in [
+            'ログイン画面の「削除完了の確認」',
+            '受付番号はメールで送らないでください',
+            '照合に使う記録と受付番号のハッシュ値は、サービスの運用中は保管',
+            'サービス終了後、削除前の情報を復元できるバックアップやスナップショットをすべて廃棄してから',
+          ]) {
+            expect(
+              find.descendant(
+                of: dialog,
+                matching: find.textContaining(notice),
+              ),
+              findsOneWidget,
+            );
+          }
           if (title == 'プライバシーポリシー') {
             expect(find.textContaining('ご本人が同意した場合に限り'), findsOneWidget);
             expect(find.textContaining('ランダムな識別子、申込時刻'), findsOneWidget);
